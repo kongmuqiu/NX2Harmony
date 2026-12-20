@@ -9175,6 +9175,11 @@ static void seed_pages_drop(void) {
     /* which mappings hold the resident set (the system's RSS_THRESHOLD_KILLER counts it): every tenth report, the six
        largest by name */
     static unsigned calls; if (calls++ % 10) return;
+    /* Walking every mapping on the presentation thread stalls the next
+     * gameplay frame. Keep the inexpensive status and budget checks above
+     * active, as on the other titles. Detailed per-mapping data is opt-in. */
+    const char *inspect_maps = getenv("TOTK_OHOS_SMAPS");
+    if (!inspect_maps || strcmp(inspect_maps, "1")) return;
     FILE *sm = fopen("/proc/self/smaps", "r"); if (!sm) return;
     enum { NTOP = 64 }; struct { char name[96]; uint64_t kb; } top[NTOP]; int ntop = 0; char cur[96] = "[anon]";
     while (fgets(line, sizeof line, sm)) {
