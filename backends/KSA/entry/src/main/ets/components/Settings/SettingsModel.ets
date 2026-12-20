@@ -67,6 +67,12 @@ const SHELL_OPTIONS: SettingOption[] = [
   new SettingOption('aspect', '画面', '画面比例', 'fill',
     [new Choice('fill', '全面屏'), new Choice('16:9', '16:9')],
     '全面屏：相机视野加宽到屏幕比例，铺满屏幕、没有左右黑边，界面仍按 16:9 摆放', V_WIDE),
+  new SettingOption('screen_fit', '画面', '画面范围', 'fit',
+    [new Choice('fit', '保留全画面'), new Choice('cover', '等比铺满'), new Choice('fill', '拉伸铺满')],
+    '即时预览。保留全画面按当前视野显示。等比铺满可能裁掉边缘信息，拉伸铺满会改变画面比例。'),
+  new SettingOption('menu_shortcut', '操作', '游戏菜单快捷入口', 'on',
+    [new Choice('on', '显示'), new Choice('off', '隐藏')],
+    '按下游戏的 + 键时，屏幕上方短暂显示鸿蒙设置。也可使用返回手势打开游戏菜单。'),
   new SettingOption('output_res', '画面', '输出分辨率', 'native',
     [new Choice('1280', '1280'), new Choice('1920', '1920'), new Choice('native', '屏幕原生')], '上屏图像的宽度，开超分时由超分放大'),
   new SettingOption('overlay', '画面', '性能浮窗', 'full',
@@ -161,6 +167,13 @@ function systemLanguage(): string {
   } catch (e) {
     return '';
   }
+}
+
+// A single list drives the panel badges and the restart prompt.
+const LIVE_OPTIONS: string[] = ['screen_fit', 'menu_shortcut', 'touch_controls', 'touch_layout', 'touch_idle'];
+
+export function liveOption(key: string): boolean {
+  return LIVE_OPTIONS.indexOf(key) >= 0;
 }
 
 export class TotkSettings {

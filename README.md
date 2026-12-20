@@ -68,6 +68,7 @@ The packed app is portable: settings, the backends' locations, the icon cache an
 
 ## What's new
 
+- **0.5.0 · In-game settings.** Open the HarmonyOS panel from the game's menu button, preview how the picture fits and change touch controls during play. Large local warmup lists now include newly visited scenes. See [in-game settings](docs/in-game-settings.md). Rebuild the apps on the phone to use this source update.
 - **0.4.0 · Source update.** Prepare supported textures locally, check shader request counts and warm pipelines on a return visit. Fixes include long-session command memory in Samurai Warriors 5, projected NPC panels in Z-A, safer save imports and touch input recovery. See [local rendering](docs/local-rendering.md). The six supported game versions are unchanged. Results vary by scene and device.
 - The desktop adapter for Tears of the Kingdom 1.4.3 now stages .nsz and .xcz files with lowercase extensions, preserving the original filename. If a hard link is unavailable, it needs space for a temporary copy.
 
@@ -213,6 +214,7 @@ NX2Harmony 是一个 Windows 桌面软件，另带命令行。它用你自己的
 
 ## 更新说明
 
+- **0.5.0 · 游戏内设置。** 用游戏菜单键调出鸿蒙设置入口，可即时预览画面范围、切换触控选项。较大的预热列表也会优先准备近期进入的场景。详见[游玩时调整鸿蒙设置](docs/in-game-settings.zh-CN.md)。使用本次源码更新需要重新构建并覆盖安装手机应用。
 - **0.4.0 · 源码更新。** 新增可选的电脑端贴图预转换、着色器请求统计和手机管线预热。修复战国无双 5 长时间游玩的命令副本积累、宝可梦 Z-A 的对话气泡位置、存档导入保护和触控释放问题。详见[本机渲染准备](docs/local-rendering.zh-CN.md)。支持的六款游戏版本不变，实际表现取决于设备和场景。
 - 王国之泪 1.4.3 的桌面适配器会在暂存时将 .nsz 和 .xcz 扩展名统一为小写，原文件名保持不变。无法创建硬链接时，需要为临时副本预留空间。
 

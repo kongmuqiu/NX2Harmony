@@ -24,7 +24,10 @@ export const cancelTouchPointer: (pointerId: number, epoch: number) => boolean;
 // Physical controllers (GameControllerKit, read in the runtime): a key the page receives itself (Select / View as
 // Minus, Switch bit 11), and the connected controllers (count -1 when the system has no GameControllerKit).
 export const setPadKey: (bit: number, down: boolean) => void;
+export const setScreenMode: (mode: number) => boolean;
+export const setSettingsOpen: (open: boolean) => boolean;
 export interface GamepadStatus {
+  menuEvent: number;
   count: number;
   name: string;
 }

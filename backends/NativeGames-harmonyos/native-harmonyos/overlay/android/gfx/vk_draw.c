@@ -7,6 +7,10 @@
    converted in the vertex shader), framebuffer origin at the top left, clip-space y up. Vulkan's clip y points down,
    so the viewport is flipped (negative height), which places every pixel where Metal places it. */
 #include "vk_int.h"
+#ifdef TOTK_OHOS
+#include "vk_screen_fit.h"
+extern int totk_ohos_screen_mode(void) __attribute__((weak));
+#endif
 #include "vk_record.h"
 #include "vk_framegen.h"
 #include "vk_framegen_qcom.h"
@@ -4281,6 +4285,7 @@ static uint32_t pipe_write_mask(const pipe_key *k) {   /* the key's channel mask
     return mask;
 }
 #include "vk_pso_runtime.inc"
+#include "vk_pso_plan.h"
 
 /* Both fast-link and ordinary publication run this with g_pq_mu held. Keep the
  * reader and file checks strict. A state the format cannot encode stays live only. */
@@ -4929,12 +4934,16 @@ void vk_pipeline_prewarm(void) {
     const char *path = getenv("TOTK_PSO_KEYS"), *enable = getenv("TOTK_PSO_PREWARM");
     /* Explicit lists keep their full, existing validation and progress semantics. The
      * local option reads only successful records already bound to this app's cache path.
-     * Load a bounded prefix in first-use order to avoid materializing an entire library. */
+     * Keep the record indices used by the cache-bound completion bitmap. */
     int automatic = local && !path && current_cache && g_pso_collect && g_pso_count;
     if (automatic) path = g_pso_path;
     pso_record *records = path && (!enable || atoi(enable)) ? pso_read(path, &g_pw_total, g_pw_digest) : NULL;
+    uint32_t *slots = NULL;
     if (automatic && records) {
-        if (g_pw_total > 1024) g_pw_total = 1024;
+        const uint32_t budget = 1024u;
+        slots = malloc(sizeof *slots * budget);
+        if (slots) g_pw_total = nx_pso_plan(records, g_pw_total, budget, slots);
+        else if (g_pw_total > budget) g_pw_total = budget;
         g_ohos_warm_large = g_pw_total > 512;
         LOGV("[pso-local] startup %u/%u graphics states; complete=%d", g_pw_total, g_pso_count, g_ohos_wait_for_pso);
     }
@@ -4943,9 +4952,13 @@ void vk_pipeline_prewarm(void) {
     if (cache) snprintf(g_pw_path, sizeof g_pw_path, "%s.pso-state", cache);
     g_pw_started = host_now_ns();
     pso_restore();
+    /* pso_restore loads the full validated bitmap and counts a prefix. The
+     * automatic schedule can include later original indices instead. */
+    if (slots) g_pw_completed = nx_pso_resumed(slots, g_pw_total, g_pw_done);
     pipe_ent *head = NULL, *tail = NULL;
     if (records && g_pw_total > g_pw_completed && compile_threads()) {
-        for (int priority = 1; priority >= 0; priority--) for (uint32_t i = 0; i < g_pw_total; i++) {
+        for (int priority = 1; priority >= 0; priority--) for (uint32_t j = 0; j < g_pw_total; j++) {
+            uint32_t i = slots ? slots[j] : j;
             if (records[i].capture != (uint32_t)priority) continue;
             if (g_pw_done[i/8] >> (i%8) & 1) continue;
             pso_record *r = records+i; pipe_key k; pso_decode(r, &k);
@@ -4961,6 +4974,7 @@ void vk_pipeline_prewarm(void) {
             if (tail) tail->next = e; else head = e; tail = e;
         }
     }
+    free(slots);
     free(records);
     /* Large local sets use up to two helpers only when a third remains available
      * for demand work. The existing outstanding-work and pressure guards still apply. */
@@ -10641,6 +10655,10 @@ static void present_generated(const tex_t *t, vk_tex *x, int srgb, const pres_bu
             dx=((int32_t)ow-dw)/2; dy=((int32_t)oh-dh)/2;
         }
     }
+#ifdef TOTK_OHOS
+    if (totk_ohos_screen_mode)
+        nx_screen_rect(totk_ohos_screen_mode(), ow, oh, &cx, &cy, &w, &h, &dx, &dy, &dw, &dh);
+#endif
     if (!pres_image(ow,oh,srgb?VK_FORMAT_R8G8B8A8_SRGB:VK_FORMAT_R8G8B8A8_UNORM) ||
         !pres_alloc(b,(VkDeviceSize)ow*oh*4)) {
         /* Queue discard-only retirement; never block game production to clean
@@ -11132,6 +11150,10 @@ static void present_window(const tex_t *t, double period, const int crop[4]) {
         dw=(int32_t)guest_fit.w; dh=(int32_t)guest_fit.h;
         dx=guest_fit.x; dy=guest_fit.y;
     }
+#ifdef TOTK_OHOS
+    if (totk_ohos_screen_mode)
+        nx_screen_rect(totk_ohos_screen_mode(), ow, oh, &cx, &cy, &w, &h, &dx, &dy, &dw, &dh);
+#endif
     VkFormat of = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
 #ifdef TOTK_OHOS
     if (pres_src == PRES_SRC_DIRECT) {   /* totk-ohos TOTK_OHOS_PRESENT=source: the crop straight into the readback buffer */

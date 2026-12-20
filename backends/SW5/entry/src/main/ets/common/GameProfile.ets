@@ -109,8 +109,8 @@ export const HIDDEN_SETTINGS: string[] = ['render_res', 'aspect', 'bc_half', 'co
 // 游戏语言: the game has Japanese and Traditional Chinese only (NACP 0x2004; S13): no 跟随系统 and no other language,
 // 繁體中文 by default, written as TOTK_LANG (services.c desired_language answers ja as ja and anything else zh-Hant).
 export const SETTING_OVERRIDES: SettingOption[] = [
-  new SettingOption('fps_cap', '性能', '游戏帧率', '60', [new Choice('60', '60')],
-    '固定 60：画面按 60 Hz 输出，帧率由游戏自己定（菜单 60 帧、战斗约 30 帧，按同系列推断，未在手机上核对）'),
+  new SettingOption('fps_cap', '性能', '游戏帧率', '60', [new Choice('60', '游戏控制')],
+    '游戏自行控制帧率，战斗目标约 30 帧。屏幕刷新率和实际战斗帧率可能不同。'),
   new SettingOption('bc_etc', '渲染', 'BC 贴图转 ETC2', 'fast',
     [new Choice('fast', '快'), new Choice('quality', '高质量')],
     '鸿蒙 GPU 没有 BC 格式：上传时把 BC 颜色贴图实时转成 ETC2（显存和采样带宽保持在压缩量级）；高质量转码更慢，换场景时可能多卡一下'),

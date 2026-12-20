@@ -613,11 +613,39 @@ static napi_value SetPadKey(napi_env env, napi_callback_info info) {
     return undefined(env);
 }
 /* gamepadStatus(): { count, name }: connected controllers (-1 without GameControllerKit) and the last one's name. */
+__attribute__((weak)) void totk_ohos_set_screen_mode(int mode);
+__attribute__((weak)) unsigned totk_ohos_menu_event(void);
+__attribute__((weak)) void totk_ohos_settings_open(int on);
+static napi_value SetSettingsOpen(napi_env env, napi_callback_info info) {
+    size_t count = 2;
+    napi_value args[2];
+    bool on;
+    if (!totk_ohos_settings_open ||
+        napi_get_cb_info(env, info, &count, args, NULL, NULL) != napi_ok || count != 1 ||
+        napi_get_value_bool(env, args[0], &on) != napi_ok)
+        return boolean(env, 0);
+    totk_ohos_settings_open(on);
+    return boolean(env, 1);
+}
+static napi_value SetScreenMode(napi_env env, napi_callback_info info) {
+    size_t count = 2;
+    napi_value args[2];
+    double v;
+    if (!totk_ohos_set_screen_mode ||
+        napi_get_cb_info(env, info, &count, args, NULL, NULL) != napi_ok || count != 1 ||
+        napi_get_value_double(env, args[0], &v) != napi_ok || (v != 0 && v != 1 && v != 2))
+        return boolean(env, 0);
+    totk_ohos_set_screen_mode((int)v);
+    return boolean(env, 1);
+}
 static napi_value GamepadStatus(napi_env env, napi_callback_info info) {
     (void)info; char name[96] = ""; int n = totk_ohos_gamepad_status ? totk_ohos_gamepad_status(name, sizeof name) : -1;
     napi_value r, c, s;
     napi_create_object(env, &r); napi_create_int32(env, n, &c); napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &s);
     napi_set_named_property(env, r, "count", c); napi_set_named_property(env, r, "name", s);
+    napi_value event;
+    napi_create_uint32(env, totk_ohos_menu_event ? totk_ohos_menu_event() : 0, &event);
+    napi_set_named_property(env, r, "menuEvent", event);
     return r;
 }
 /* bootStatus(): the loading screen's state (frontend_ohos.c totk_ohos_boot_status): { stage, detail, done, total, items,
@@ -739,6 +767,8 @@ static napi_value Init(napi_env env, napi_value exports) {
                                        {"cancelTouchPointer", NULL, CancelTouchPointer, NULL, NULL, NULL, napi_default, NULL},
                                        {"setPadKey", NULL, SetPadKey, NULL, NULL, NULL, napi_default, NULL},
                                        {"gamepadStatus", NULL, GamepadStatus, NULL, NULL, NULL, napi_default, NULL},
+                                       {"setScreenMode", NULL, SetScreenMode, NULL, NULL, NULL, napi_default, NULL},
+                                       {"setSettingsOpen", NULL, SetSettingsOpen, NULL, NULL, NULL, napi_default, NULL},
                                        {"bootStatus", NULL, BootStatus, NULL, NULL, NULL, napi_default, NULL},
                                        {"setForeground", NULL, SetForeground, NULL, NULL, NULL, napi_default, NULL},
                                        {"isStarted", NULL, IsStarted, NULL, NULL, NULL, napi_default, NULL},

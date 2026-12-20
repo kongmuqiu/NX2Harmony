@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 /* HarmonyOS window frontend for the Android-stack runtime (built with TOTK_ANDROID_APP, in place of the Android app's
    runtime/frontend_android.c). Like that one it shares the boot log, nn::vi and the game thread of
    runtime/frontend_headless.c (included below) and adds what the app build expects from its frontend:
@@ -175,6 +176,49 @@ static int android_display_vsync_start(void) {
 
 /* ---- controller: the on-screen controls ---- */
 static pthread_mutex_t pad_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Display policy is sampled at each real or interpolated blit. The input
+ * notification observes the original control and never consumes a button. */
+static _Atomic int nx_screen;
+static _Atomic unsigned nx_menu;
+static uint64_t nx_previous_buttons; /* pad_mu */
+__attribute__((visibility("hidden"))) int totk_ohos_screen_mode(void) {
+    return atomic_load_explicit(&nx_screen, memory_order_relaxed);
+}
+__attribute__((visibility("hidden"))) void totk_ohos_set_screen_mode(int mode) {
+    if (mode >= 0 && mode <= 2) atomic_store_explicit(&nx_screen, mode, memory_order_relaxed);
+}
+__attribute__((visibility("hidden"))) unsigned totk_ohos_menu_event(void) {
+    return atomic_load_explicit(&nx_menu, memory_order_relaxed);
+}
+static void observe_game_menu(uint64_t buttons) {
+    const uint64_t menu = 4; /* X */
+    uint64_t rising = buttons & ~nx_previous_buttons;
+    nx_previous_buttons = buttons;
+    if (!(rising & (menu | 2))) return;
+    unsigned seq = atomic_load_explicit(&nx_menu, memory_order_relaxed);
+    atomic_store_explicit(&nx_menu, ((seq + 2u) & ~1u) | ((rising & 2) ? 0u : 1u), memory_order_relaxed);
+}
+/* pad_mu. A physical controller remains connected while editing host settings.
+ * Do not pass its input to the game until each held control has been released. */
+static int nx_panel;
+static uint64_t nx_held;
+static unsigned nx_sticks;
+static void filter_settings_input(RuntimeGamepadState *out) {
+    if (!nx_panel && !nx_held && !nx_sticks) return;
+    unsigned left = out->lx < -4096 || out->lx > 4096 || out->ly < -4096 || out->ly > 4096;
+    unsigned right = out->rx < -4096 || out->rx > 4096 || out->ry < -4096 || out->ry > 4096;
+    unsigned active = left | (right << 1);
+    if (nx_panel) {
+        nx_held = out->buttons;
+        nx_sticks = active;
+    } else {
+        nx_held &= out->buttons;
+        nx_sticks &= active;
+    }
+    out->buttons &= ~nx_held;
+    if (nx_panel || (nx_sticks & 1)) out->lx = out->ly = 0;
+    if (nx_panel || (nx_sticks & 2)) out->rx = out->ry = 0;
+}
 static RuntimeGamepadState pad;
 void runtime_gamepad_start(void) {}
 static void touch_clear_locked(void);
@@ -237,6 +281,8 @@ void runtime_gamepad_read(RuntimeGamepadState *out) {
         if (abs(hw.rx) + abs(hw.ry) > abs(out->rx) + abs(out->ry)) { out->rx = hw.rx; out->ry = hw.ry; }
     }
     look_read_locked(out);
+    observe_game_menu(out->buttons);
+    filter_settings_input(out);
     pthread_mutex_unlock(&pad_mu);
 }
 __attribute__((visibility("hidden"))) void totk_ohos_pad(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
@@ -261,6 +307,14 @@ static void touch_clear_locked(void) {
     memset(&look, 0, sizeof look);
     look.id = -1;
     if (++touch_epoch == 0) touch_epoch = 1;   /* 0 is reserved for inactive input */
+}
+__attribute__((visibility("hidden"))) void totk_ohos_settings_open(int on) {
+    pthread_mutex_lock(&pad_mu);
+    if (nx_panel != !!on) {
+        touch_clear_locked();
+        nx_panel = !!on;
+    }
+    pthread_mutex_unlock(&pad_mu);
 }
 __attribute__((visibility("hidden"))) void totk_ohos_touch_foreground(int on) {
     pthread_mutex_lock(&pad_mu);

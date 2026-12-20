@@ -6,6 +6,15 @@
 
 ## 尚未发布
 
+## 0.5.0 · 2026-12-20 · 游戏内设置与显示适配
+
+游戏版本和适配状态沿用 0.4.0。需要重新构建手机应用。见[使用说明](docs/in-game-settings.zh-CN.md)。
+
+- 六款游戏均可从原有菜单键旁的快捷入口、顶部菜单或系统返回手势进入鸿蒙设置。设置按游戏保存。触控与外接手柄在设置界面内隔离，避免退出时带入长按。
+- 增加完整显示、等比裁切和拉伸三种显示方式，支持即时预览和取消恢复。摇杆和触控按钮避让屏幕挖孔与底部手势区域。
+- 设置页区分保存即用和重启后生效的选项，保留启动页的预设。隐藏无效的场景分辨率和插帧选项，修正马力欧赛车世界浮窗误报辅助画面尺寸的问题。
+- 本机预热为新场景和反复构建的管线预留位置。马力欧赛车世界的本机预热上限增至 4096 条，已有缓存的完成标记仍按原始索引核对。
+
 ## 0.4.0 · 2026-12-20 · 运行时、缓存和桌面工具
 
 沿用 0.3.0 的六款游戏和版本，状态见 `games.tsv`。
@@ -87,6 +96,15 @@
 Versions are major.minor.patch. Each names the game versions it can build (see `games.tsv`).
 
 ### Unreleased
+
+### 0.5.0 · 2026-12-20 · In-game settings and display fit
+
+The same six revisions and compatibility statuses as 0.4.0. Rebuild the apps on the phone. See [usage](docs/in-game-settings.md).
+
+- Access the HarmonyOS settings panel through the game menu shortcut, top menu or system back gesture. Each app keeps its own settings. Controls held in the panel must be released before they can affect the game again.
+- Preview a complete, cropped or stretched picture and cancel to restore the previous fit. Touch controls account for cutouts and the navigation gesture area.
+- See which choices require a restart, apply presets during play and hide unsupported options. Mario Kart World's overlay now reports the main scene size instead of an auxiliary target.
+- Reserve space in local warmup queues for newly visited scenes and repeatedly compiled states. Mario Kart World's local limit is now 4096. Completion checks still use the original cache slots.
 
 ### 0.4.0 · 2026-12-20 · Runtime, local caches and desktop tools
 

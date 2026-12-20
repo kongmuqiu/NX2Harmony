@@ -97,7 +97,7 @@ export struct GameMenu {
         })
         .onClick(() => { this.onResume(); })
         Row({ space: 10 }) {
-          MenuTile({ badgeName: 'settings', label: '游戏设置', value: '应用后重启', onTap: () => { this.onSettings(); } })
+          MenuTile({ badgeName: 'settings', label: '鸿蒙设置', value: '画面与操作', onTap: () => { this.onSettings(); } })
           MenuTile({ badgeName: this.touchMode === 'hide' ? 'eye_off' : 'touch', label: '触屏按键',
             value: touchModeText(this.touchMode), onTap: () => { this.onTouchMode(); } })
           MenuTile({ badgeName: 'controller', label: '按键布局', value: this.standard ? '标准手柄' : GameProfile.layoutName,

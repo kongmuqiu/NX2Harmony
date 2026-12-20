@@ -9,6 +9,7 @@ here = Path(__file__).resolve().parent
 backends = here.parents[1] / "backends"
 for t in [
     "test_request_io.py",
+    "test_settings_input.py",
     "test_sw5_lifetime.py",
     "test_pc_bc.py",
     "test_learned.py",
@@ -47,6 +48,57 @@ with tempfile.TemporaryDirectory() as temp:
             "-I",
             str(backends / "LZA/native-harmonyos/overlay/android/gfx"),
             str(here / "test_pool_index.c"),
+            "-o",
+            str(p),
+        ],
+        check=True,
+    )
+    subprocess.run([str(p)], check=True)
+    for backend in ["LZA", "OOT", "KSA", "MKW", "SW5", "NativeGames-harmonyos"]:
+        directory = backends / backend / "native-harmonyos/overlay/android/gfx"
+        assert (directory / "vk_screen_fit.h").read_bytes() == (
+            backends / "LZA/native-harmonyos/overlay/android/gfx/vk_screen_fit.h"
+        ).read_bytes()
+        assert (directory / "vk_draw.c").read_text(encoding="utf8").count(
+            "nx_screen_rect(totk_ohos_screen_mode()"
+        ) == 2
+    subprocess.run(
+        [
+            "gcc",
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(directory),
+            str(here / "test_screen_fit.c"),
+            "-lm",
+            "-o",
+            str(p),
+        ],
+        check=True,
+    )
+    subprocess.run([str(p)], check=True)
+
+    for backend in ["LZA", "OOT", "KSA", "MKW", "SW5", "NativeGames-harmonyos"]:
+        folder = backends / backend / "native-harmonyos/overlay/android/gfx"
+        assert (folder / "vk_pso_plan.h").read_bytes() == (directory / "vk_pso_plan.h").read_bytes()
+        source = (folder / "vk_draw.c").read_text(encoding="utf8")
+        assert "uint32_t i = slots ? slots[j] : j;" in source
+        assert "e->list_index = i+1;" in source
+        assert "nx_pso_resumed(slots, g_pw_total, g_pw_done)" in source
+    subprocess.run(
+        [
+            "gcc",
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(directory),
+            str(here / "test_pso_plan.c"),
             "-o",
             str(p),
         ],

@@ -2,8 +2,8 @@
 // groups (a rail on the left when wide, chips on top when narrow) and each option of the group as a card of choices.
 // Options for another game version than the runtime's (gameVersion, libtotk_ohos.so gameVersion()) are not shown.
 // It edits a TotkSettings: onChanged after every change (the launcher saves at once); with an applyLabel it shows the
-// footer whose button calls onApply (in game: save and restart).
-import { TotkSettings, OPTIONS, GROUPS, PRESETS, SettingOption, Choice, Preset } from './SettingsModel';
+// footer whose button calls onApply (in game: apply live settings and let the player choose when to restart).
+import { TotkSettings, liveOption, OPTIONS, GROUPS, PRESETS, SettingOption, Choice, Preset } from './SettingsModel';
 import { badge } from '../../common/Icons';
 import { Ui, alpha } from '../../common/Theme';
 import { GameProfile } from '../../common/GameProfile';
@@ -37,9 +37,14 @@ export struct SettingsPanel {
   @State wide: boolean = false;
   gameVersion: string = '1.4.3';
   applyLabel: string = '';
+  bootSettings: TotkSettings | undefined = undefined;
   onApply: () => void = () => {};
   onClose?: () => void;
   onChanged: () => void = () => {};
+
+  aboutToAppear(): void {
+    if (this.applyLabel.length > 0) this.group = '画面';
+  }
 
   private pick(key: string, value: string): void {
     this.settings.set(key, value);
@@ -113,10 +118,27 @@ export struct SettingsPanel {
       .onClick(() => this.pick(o.key, c.value))
   }
 
+  private pending(key: string): boolean {
+    return this.version >= 0 && !liveOption(key) && this.bootSettings !== undefined &&
+      this.settings.get(key) !== this.bootSettings.get(key);
+  }
+
+  private timing(key: string): string {
+    if (key === 'screen_fit') return '即时预览';
+    if (liveOption(key)) return '保存即用';
+    return this.pending(key) ? '待重启' : '下次启动';
+  }
+
   @Builder
   private optionCard(o: SettingOption) {
     Column() {
-      Text(o.title).fontSize(15).fontWeight(FontWeight.Bolder).fontColor(Ui.text).margin({ bottom: 8 })
+      Row({ space: 8 }) {
+        Text(o.title).fontSize(15).fontWeight(FontWeight.Bolder).fontColor(Ui.text).layoutWeight(1)
+        if (this.applyLabel.length > 0 && o.choices.length > 1) {
+          Text(this.timing(o.key)).fontSize(11)
+            .fontColor(this.pending(o.key) ? Ui.warn : liveOption(o.key) ? GameProfile.accent : Ui.text2)
+        }
+      }.width('100%').margin({ bottom: 8 })
       Flex({ wrap: FlexWrap.Wrap }) {
         ForEach(o.choices, (c: Choice) => { this.choicePill(o, c) }, (c: Choice) => o.key + c.value)
       }
@@ -137,6 +159,13 @@ export struct SettingsPanel {
   private options() {
     Scroll() {
       Column() {
+        if (this.applyLabel.length > 0 && this.group === '性能' && PRESETS.length > 0) {
+          Scroll() {
+            Row() {
+              ForEach(PRESETS, (p: Preset) => { this.presetCard(p) }, (p: Preset) => p.name)
+            }
+          }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%').margin({ bottom: 8 })
+        }
         ForEach(this.shown(this.group), (o: SettingOption) => { this.optionCard(o) }, (o: SettingOption) => o.key)
       }.width('100%').alignItems(HorizontalAlign.Start)
     }.layoutWeight(1).scrollBar(BarState.Off).align(Alignment.Top).edgeEffect(EdgeEffect.Spring)
@@ -144,16 +173,18 @@ export struct SettingsPanel {
 
   build() {
     Column() {
-      Row() {
-        Scroll() {
-          Row() {
-            ForEach(PRESETS, (p: Preset) => { this.presetCard(p) }, (p: Preset) => p.name)
+      if (this.applyLabel.length === 0) {
+        Row() {
+          Scroll() {
+            Row() {
+              ForEach(PRESETS, (p: Preset) => { this.presetCard(p) }, (p: Preset) => p.name)
+            }
+          }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).layoutWeight(1)
+          if (this.current() === '') {
+            Text('自定义').fontSize(12).fontWeight(FontWeight.Bold).fontColor(Ui.warn).margin({ left: 8 })
           }
-        }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).layoutWeight(1)
-        if (this.current() === '') {
-          Text('自定义').fontSize(12).fontWeight(FontWeight.Bold).fontColor(Ui.warn).margin({ left: 8 })
-        }
-      }.width('100%').margin({ bottom: 10 })
+        }.width('100%').margin({ bottom: 10 })
+      }
       if (this.wide) {
         Row() {
           Scroll() {
@@ -173,7 +204,7 @@ export struct SettingsPanel {
       }
       if (this.applyLabel.length > 0) {
         Row() {
-          Text('设置在下次启动游戏时生效').fontSize(11).fontColor(Ui.text3)
+          Text('取消可还原预览').fontSize(11).fontColor(Ui.text2).maxLines(2)
           Blank()
           if (this.onClose) {
             GameButton({ label: '取消', onTap: () => { if (this.onClose) this.onClose(); } }).margin({ right: 10 })

@@ -86,8 +86,8 @@ export const HIDDEN_SETTINGS: string[] = ['render_res', 'console_mode', 'frame_g
 // (overlay/runtime/hid_feedback.c), a path not run on this game yet, so 开 stays the default (the runtime's, and what
 // the B5 run used). TODO(P5): whether the game steers by motion in handheld by default.
 export const SETTING_OVERRIDES: SettingOption[] = [
-  new SettingOption('fps_cap', '性能', '游戏帧率', '30', [new Choice('30', '30')],
-    '固定 30 帧：游戏用自带的 30 帧模式（不是上限），画面按 60 Hz 输出；60 帧还在验证，暂不开放'),
+  new SettingOption('fps_cap', '性能', '游戏帧率', '30', [new Choice('30', '30 帧模式')],
+    '使用游戏自带的 30 帧模式，实际帧率随赛道和系统负载变化。'),
   new SettingOption('bc_etc', '渲染', 'BC 贴图转 ETC2', 'fast',
     [new Choice('fast', '开（快）'), new Choice('quality', '开（高质量）')],
     '鸿蒙 GPU 没有 BC 格式：上传时把 BC 颜色贴图实时转成 ETC2，显存和采样带宽回到压缩量级。马车不提供“关”：解码成 RGBA8 要多用 4–8 倍显存，容易超过系统的显存线被结束'),
