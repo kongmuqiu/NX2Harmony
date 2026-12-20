@@ -5178,7 +5178,14 @@ void vk_pipeline_prewarm(void) {
 #endif
     const char *mode = getenv("TOTK_OHOS_PSO_MODE");
     int local = mode && (!strcmp(mode,"warm") || !strcmp(mode,"complete"));
+#ifdef TOTK_GAME_SW5
+    /* A previous session can finish its driver-cache work without leaving a
+     * usable pipeline handle in this process. Do not skip the first draw of
+     * a battle when rebuilding one of those states. */
+    g_ohos_wait_for_pso = 1;
+#else
     g_ohos_wait_for_pso = mode && !strcmp(mode,"complete");
+#endif
     const char *collect = getenv("TOTK_PSO_COLLECT");
     g_pso_collect = collect ? atoi(collect) != 0 : TOTK_PSO_COLLECT_DEFAULT;
     const char *current_cache = vk_pcache_current_path();
@@ -5205,7 +5212,8 @@ void vk_pipeline_prewarm(void) {
         if (slots) g_pw_total = nx_pso_plan(records, g_pw_total, budget, slots);
         else if (g_pw_total > budget) g_pw_total = budget;
         g_ohos_warm_large = g_pw_total > 512;
-        LOGV("[pso-local] startup %u/%u graphics states; complete=%d", g_pw_total, g_pso_count, g_ohos_wait_for_pso);
+        LOGV("[pso-local] startup %u/%u graphics states; complete=%d wait_on_use=%d",
+             g_pw_total, g_pso_count, mode && !strcmp(mode,"complete"), g_ohos_wait_for_pso);
     }
     if (path && (!enable || atoi(enable)) && !records) LOGV("[pso-prewarm] rejected unreadable/incompatible/checksum-failed list: %s", path);
     const char *cache = vk_pcache_current_path();
@@ -5217,11 +5225,19 @@ void vk_pipeline_prewarm(void) {
     if (slots) g_pw_completed = nx_pso_resumed(slots, g_pw_total, g_pw_done);
     pipe_ent *head = NULL, *tail = NULL;
     unsigned mesh_restored = 0;
-    if (records && g_pw_total > g_pw_completed && compile_threads()) {
+    /* A completion bit is tied to the saved driver cache, not to a live
+     * VkPipeline handle. Recreate small local sets on the worker while the
+     * title loads. Keep the saved bitmap and explicit list semantics. */
+    int refresh_handles = 0;
+#ifdef TOTK_GAME_SW5
+    refresh_handles = automatic && g_pw_total && g_pw_total <= 512u && g_pw_completed;
+#endif
+    if (records && (refresh_handles || g_pw_total > g_pw_completed) && compile_threads()) {
+        if (refresh_handles) LOGV("[pso-local] restoring handles for %u previously completed graphics states", g_pw_completed);
         for (int priority = 1; priority >= 0; priority--) for (uint32_t j = 0; j < g_pw_total; j++) {
             uint32_t i = slots ? slots[j] : j;
             if (records[i].capture != (uint32_t)priority) continue;
-            if (g_pw_done[i/8] >> (i%8) & 1) continue;
+            if (!refresh_handles && (g_pw_done[i/8] >> (i%8) & 1)) continue;
             pso_record *r = records+i; pipe_key k; pso_decode(r, &k);
             k.vs = local_vertex_stage((const char *)r->key, automatic, &mesh_restored);
             k.fs = r->key[80] ? vk_shader_seed((const char *)r->key+80, 1, pso_u32(r->key+160)) : NULL;

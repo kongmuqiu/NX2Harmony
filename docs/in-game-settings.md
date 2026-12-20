@@ -32,4 +32,6 @@ In Pokémon Legends: Z-A, the wide view keeps the minimap, compass, location mar
 
 Large local warmup lists retain startup states and make room for recently added scene states and repeated builds. Completion markers still refer to the original records. Explicit lists retain their order and validation. See [local rendering preparation](local-rendering.md).
 
+Samurai Warriors 5 waits for graphics pipelines on first use even when warmup is off. For automatic lists of up to 512 entries, a worker recreates the pipeline objects at startup even when the previous session finished compiling them. Complete drawing also predicts upcoming pipelines. A new state can still cause a pause.
+
 A 60 Hz menu can be followed by 30 fps gameplay. Compare the same route on first and repeat visits while moving, turning and fighting. Separate loading, cinematics, mission screens, dialogue and stationary views from gameplay samples.

@@ -76,7 +76,7 @@ const SHELL_OPTIONS: SettingOption[] = [
     [new Choice('off', '关'), new Choice('fps', '帧率'), new Choice('full', '完整')]),
   new SettingOption('local_pso', '渲染', '管线预热', 'warm',
     [new Choice('warm', '本机预热'), new Choice('complete', '完整绘制'), new Choice('off', '关')],
-    '在本机记录已成功编译的图形管线，下次启动时预热。完整绘制会等待首次编译，首次进场可能停顿。'),
+    '本机预热会提前准备已记录的管线，完整绘制还会预测后续用到的管线。关闭预热后，首次使用仍会等待编译，以免人物拉伸。'),
   new SettingOption('hitch_log', '画面', '长帧诊断', 'full',
     [new Choice('full', '跟随完整浮窗'), new Choice('on', '开'), new Choice('off', '关')],
     '记录较长的渲染帧、等待和管线编译耗时。日志保存在本机，下次启动游戏生效。'),
