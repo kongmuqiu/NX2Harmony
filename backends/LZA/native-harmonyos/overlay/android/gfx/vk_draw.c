@@ -6355,7 +6355,7 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
                                     S.vp[0][0], S.vp[0][2], x0, w, (float)(1/f), &anchor)) {
                     za_fit_radar(&g_za_world_panel, pane[2], S.vp[0][1], S.vp[0][3], x0, y0, w, h, (float)(1/f));
                     g_ui_aspect.sx = (float)(1/f)*g_za_world_panel.compact_scale;
-                    g_ui_aspect.cx = anchor;
+                    g_ui_aspect.cx = za_panel_pivot(&g_za_world_panel, g_ui_aspect.sx, anchor);
                     if (g_za_world_panel.compact_scale < 1.0f) {
                         g_ui_aspect.sy = g_za_world_panel.compact_scale;
                         g_ui_aspect.cy = g_za_world_panel.compact_y;
@@ -11113,6 +11113,8 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
 #endif
     uint64_t now = host_now_ns(), n = ++g_present_n;
     ohos_frame_intervals(now, n);
+    extern void vk_pool_cost_report(uint64_t);
+    vk_pool_cost_report(n);
     hitch_present(now, n);
     if (vk_lag_capture_on()) nvn_dirty_lag_frame(n + 1);
     probe_frame_end(n);

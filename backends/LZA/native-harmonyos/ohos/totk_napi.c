@@ -242,6 +242,8 @@ static const char *totk_start_once(const char *files_dir) {
     /* Small transform feedback passes frequently end the command stream
        in the city. Keep a single recording owner to avoid repeated tile flushes. */
     setenv("TOTK_VK_REC_THREADS", "0", 0);
+    /* Reuse resolved textures only until the registry, identity or submission advances. */
+    setenv("TOTK_VK_TEX_MEMO", "1", 0);
     /* Texture-upload staging comes from the 8 submission slots' arenas, and without a cap each slot keeps its high-water
        for the session (nvn_vk.c arena_retain_cap): 2.0-2.7 GB after a few area loads on this phone, on top of the pools
        and images, and the system killed the game (signal 9) while the GPU driver purged regions of a 5.8-6.0 GB total.

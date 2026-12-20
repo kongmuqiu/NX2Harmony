@@ -1181,6 +1181,73 @@ static void ohos_nb_probe(void) {
    pools are never vkMapMemory'd, so no flush/invalidate calls exist to make. The fd of the buffer's handle is mapped at
    the guest address as before. Returns that fd (duplicated), or -1 with nothing left allocated.
    TOTK_OHOS_POOL_ALLOC=export keeps the export path. */
+/* Retain only imported, dedicated small buffers after synchronous pool
+ * finalization. Never retain a guest pointer, owner, handle identity, alias,
+ * texture or descriptor. All calls hold g_pool_mu. The existing mapping path
+ * overwrites every byte of the page-rounded range before publication. */
+typedef struct ohos_idle_buffer {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    void *nb;
+    size_t bytes;
+    int fd;
+} ohos_idle_buffer;
+enum { OHOS_IDLE_CAP = 192 };
+static ohos_idle_buffer ohos_idle[OHOS_IDLE_CAP];
+static unsigned ohos_idle_n;
+static size_t ohos_idle_bytes;
+static uint64_t ohos_used_count, ohos_reuse_count;
+
+static size_t ohos_reuse_budget(void) {
+    static size_t budget = SIZE_MAX;
+    if (budget == SIZE_MAX) {
+        const char *cfg = getenv("TOTK_OHOS_POOL_REUSE_MB");
+        long mb = cfg ? atol(cfg) : 32;
+        budget = (size_t)(mb < 0 ? 0 : mb > 64 ? 64 : mb) << 20;
+    }
+    return budget;
+}
+
+static int ohos_park(pool_ent *e, size_t size) {
+    size_t budget = ohos_reuse_budget();
+    if (!e->nb || !e->buf || !e->mem || e->fd < 0 || !size || size > (1u << 20) ||
+        ohos_idle_n >= OHOS_IDLE_CAP || ohos_idle_n >= V.props.limits.maxMemoryAllocationCount / 16 ||
+        size > budget || ohos_idle_bytes > budget - size) return 0;
+    ohos_idle[ohos_idle_n++] = (ohos_idle_buffer){e->buf, e->mem, e->nb, size, e->fd};
+    ohos_idle_bytes += size;
+    e->nb = NULL; e->buf = VK_NULL_HANDLE; e->mem = VK_NULL_HANDLE; e->fd = -1;
+    return 1;
+}
+
+static int ohos_reuse(pool_ent *e, size_t size) {
+    ++ohos_used_count;
+    if (g_hitch_on && !(ohos_used_count % 1024))
+        LOGV("[pool-reuse] allocations=%llu reused=%llu held=%u bytes=%llu",
+             (unsigned long long)ohos_used_count, (unsigned long long)ohos_reuse_count,
+             ohos_idle_n, (unsigned long long)ohos_idle_bytes);
+    for (unsigned i = ohos_idle_n; i; --i) {
+        ohos_idle_buffer b = ohos_idle[i-1];
+        if (b.bytes != size) continue;
+        ohos_idle[i-1] = ohos_idle[--ohos_idle_n];
+        ohos_idle_bytes -= size;
+        ++ohos_reuse_count;
+        e->buf = b.buf; e->mem = b.mem; e->nb = b.nb;
+        return b.fd;
+    }
+    return -1;
+}
+
+static void ohos_reuse_trim(void) {
+    while (ohos_idle_n) {
+        ohos_idle_buffer *b = &ohos_idle[--ohos_idle_n];
+        close(b->fd);
+        vkDestroyBuffer(g_dev, b->buf, NULL);
+        vk_memory_release(b->mem, VK_MEMORY_POOL);
+        OH_NativeBuffer_Unreference((OH_NativeBuffer *)b->nb);
+    }
+    ohos_idle_bytes = 0;
+}
+
 static int ohos_pool_import(pool_ent *e, size_t size) {
     static PFN_vkGetNativeBufferPropertiesOHOS props_fn; static int said;
     if (!props_fn) props_fn = (PFN_vkGetNativeBufferPropertiesOHOS)gipa(V.inst, "vkGetNativeBufferPropertiesOHOS");
@@ -1238,7 +1305,15 @@ static int back_pool(pool_ent *e) {
     if (g_pool_mode == POOLS_OHOS) {
         if (getenv("TOTK_OHOS_NB_PROBE")) ohos_nb_probe();
         const char *how = getenv("TOTK_OHOS_POOL_ALLOC");
-        if (!how || strcmp(how, "export")) { fd = ohos_pool_import(e, size); imported = fd >= 0; }
+        if (!how || strcmp(how, "export")) {
+            fd = ohos_reuse(e, size);
+            if (fd < 0) fd = ohos_pool_import(e, size);
+            if (fd < 0 && ohos_idle_n) {
+                ohos_reuse_trim();
+                fd = ohos_pool_import(e, size);
+            }
+            imported = fd >= 0;
+        }
     }
     if (g_pool_mode == POOLS_OHOS && !imported) {
         /* Dedicated export as an OH_NativeBuffer; its BufferHandle fd (a dma-buf) is then mapped as in export. The fd is
@@ -1342,7 +1417,8 @@ static int back_pool(pool_ent *e) {
 #endif
     return 1;
 }
-static void unback_pool(pool_ent *e) {
+static void unback_pool(pool_ent *e, int can_park) {
+    (void)can_park;
     size_t size = e->end - e->base;
 #ifdef TOTK_OHOS
     /* HarmonyOS: mremap onto the native-buffer mapping fails (EINVAL; every other mremap works, native-harmonyos probe).
@@ -1361,6 +1437,8 @@ static void unback_pool(pool_ent *e) {
             LOGV("pool %#llx+%#zx: native buffer unmapped first (MAP_FIXED over it: %s)", (unsigned long long)e->base, size, strerror(err));
         }
         munmap(tmp, size); close(mfd);
+        /* Restoration must succeed before we can recycle this backing. */
+        if (can_park && ohos_park(e, size)) return;
         close(e->fd); e->fd = -1;
     }
 #endif
@@ -1384,7 +1462,27 @@ static void pool_insert(pool_ent *e) {
     if (g_npool == g_cappool) { g_cappool = g_cappool ? 2 * g_cappool : 64; g_pools = VK_REALLOC(g_pools, (size_t)g_cappool * sizeof *g_pools); }
     g_pools[g_npool++] = e;
 }
+/* Timing is enabled with the frame hitch log only. Add/remove may occur
+ * on different threads. The component timers are CPU time spans and may
+ * overlap. The finalize timer includes the del_range substeps. */
+enum { PC_ADD, PC_DEL, PC_ADD_NS, PC_DEL_NS, PC_WAIT_NS, PC_DIRTY_NS, PC_UNBACK_NS, PC_TEX_NS, PC_BYTES, PC_NR };
+static _Atomic uint64_t pool_cost[PC_NR];
+static uint64_t pool_tick(void) { return g_hitch_on ? host_now_ns() : 0; }
+static void pool_elapsed(unsigned what, uint64_t t) {
+    if (t) atomic_fetch_add_explicit(&pool_cost[what], host_now_ns() - t, memory_order_relaxed);
+}
+void vk_pool_cost_report(uint64_t frame) {
+    if (!g_hitch_on) return;
+    uint64_t v[PC_NR];
+    for (unsigned i=0; i<PC_NR; ++i) v[i]=atomic_exchange_explicit(&pool_cost[i],0,memory_order_relaxed);
+    if (v[PC_ADD_NS]+v[PC_DEL_NS]<2000000 && v[PC_DEL]<32 && v[PC_ADD]<32) return;
+    LOGV("[pool-cost] frame=%llu create=%llu retire=%llu create_ms=%.2f retire_ms=%.2f wait_ms=%.2f dirty_ms=%.2f backing_ms=%.2f texture_ms=%.2f retired_mb=%.2f",
+        (unsigned long long)frame,(unsigned long long)v[PC_ADD],(unsigned long long)v[PC_DEL],
+        v[PC_ADD_NS]/1e6,v[PC_DEL_NS]/1e6,v[PC_WAIT_NS]/1e6,v[PC_DIRTY_NS]/1e6,
+        v[PC_UNBACK_NS]/1e6,v[PC_TEX_NS]/1e6,v[PC_BYTES]/1048576.0);
+}
 static void add_range(const void *mem, uint64_t size, int virt) {
+    uint64_t tc = pool_tick();
     mtl_init();
     uintptr_t pg = page_sz(), lo = (uintptr_t)mem, hi = lo + size;
     if (g_pool_mode == POOLS_HOST && pg < g_host_align) pg = (uintptr_t)g_host_align;
@@ -1400,6 +1498,8 @@ static void add_range(const void *mem, uint64_t size, int virt) {
     if (e->kind == K_OWN) g_pool_bytes += e->end - e->base;
     pool_insert(e);
     pthread_mutex_unlock(&g_pool_mu);
+    if (tc) atomic_fetch_add_explicit(&pool_cost[PC_ADD],1,memory_order_relaxed);
+    pool_elapsed(PC_ADD_NS,tc);
 }
 static int pool_gpu_quiet(void);
 static void del_range(const void *mem, int wait_gpu) {
@@ -1421,12 +1521,17 @@ static void del_range(const void *mem, int wait_gpu) {
         for (int i = 0; i < g_nalias; ) { if (g_alias[i].owner == e) g_alias[i] = g_alias[--g_nalias]; else i++; }
         if (wait_gpu) vk_gpu_idle();
         HK_ADD(idle_pool, 1);
-        unback_pool(e);
+        uint64_t tc = pool_tick();
+        unback_pool(e, !wait_gpu);
+        pool_elapsed(PC_UNBACK_NS,tc);
+        if (tc) atomic_fetch_add_explicit(&pool_cost[PC_BYTES], e->end - e->base, memory_order_relaxed);
         g_pool_bytes -= e->end - e->base;
     }
     pthread_mutex_unlock(&g_pool_mu);
+    uint64_t tr = pool_tick();
     vk_wb_range_gone(e->base, e->end);
     if (e->kind == K_OWN) vk_tex_pool_gone(e->base, e->end);   /* after the pool lock: texture code takes the locks the other way round */
+    pool_elapsed(PC_TEX_NS,tr);
     free(e);
 }
 void mtl_pool_add(const void *mem, uint64_t size) { add_range(mem, size, 0); }
@@ -3522,6 +3627,7 @@ static uint64_t pool_wait_ticket(uint64_t ticket) {
     return elapsed;
 }
 void mtl_pool_finalize(const void *mem) {
+    uint64_t t0 = pool_tick();
     pthread_once(&g_pool_stats_once, pool_stats_init);
     runtime_host_wait wait = {0};
     uint64_t waited = 0;
@@ -3531,8 +3637,11 @@ void mtl_pool_finalize(const void *mem) {
     int pending = atomic_load(&g_done) < initial;
     if (pending && runtime_host_wait_begin) runtime_host_wait_begin(&wait);
     if (pending) waited += pool_wait_ticket(initial);
+    pool_elapsed(PC_WAIT_NS,t0);
     uint64_t dirty_start = g_pool_stats && pending ? host_now_ns() : 0;
+    uint64_t td = pool_tick();
     nvn_dirty_remove_range(mem);
+    pool_elapsed(PC_DIRTY_NS,td);
     if (dirty_start) waited += host_now_ns() - dirty_start;
     for (;;) {
         /* Keep one token through retries: no core reacquisition under rec/pool.
@@ -3546,7 +3655,9 @@ void mtl_pool_finalize(const void *mem) {
         }
         vk_rec_unlock();
         if (!wait.active && runtime_host_wait_begin) runtime_host_wait_begin(&wait);
+        uint64_t retry = pool_tick();
         waited += pool_wait_ticket(ticket);
+        pool_elapsed(PC_WAIT_NS,retry);
         /* A different producer may have submitted after our snapshot. Reacquire
            recording and recheck, rather than destroying behind that producer. */
     }
@@ -3561,6 +3672,8 @@ void mtl_pool_finalize(const void *mem) {
         while (maximum < waited && !atomic_compare_exchange_weak(&g_pool_wait_max_ns, &maximum, waited)) {}
         pool_stats_report();
     }
+    if (t0) atomic_fetch_add_explicit(&pool_cost[PC_DEL],1,memory_order_relaxed);
+    pool_elapsed(PC_DEL_NS,t0);
 }
 static uint64_t rec_service_percentile(unsigned percent) { /* g_rec_service_mu; upper bound, including overflow */
     uint64_t want = (g_rec_service_stats.samples * percent + 99) / 100, total = 0;

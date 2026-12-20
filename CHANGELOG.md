@@ -13,6 +13,7 @@
 - 战国无双 5 会在录制器的命令或控制空间耗尽时请求新空间。仅在同一录制器复用命令存储区时，提前回收已同步回放且不再共享的单次命令记录。
 - 除战国无双 5 的原有流程外，其他五款可按需在本机准备主贴图。马力欧赛车世界和王国之泪支持内嵌贴图，马力欧赛车世界和时之笛支持地形。转换包按切片校验。运行时可以回到原转换路径。
 - 增加本机管线积累、预热和真实游戏帧间隔诊断。电脑端可查看缺失请求的目录统计、比较本机基线和导出汇总。请求完整写入才可见，所有游戏数据都留在玩家设备上。
+- 宝可梦 Z-A 释放内存池时只检查可能相交的贴图。小型原生缓冲按大小复用，保留完整的数据恢复流程和 GPU 同步。
 - 改善宝可梦 Z-A 宽屏场景的气泡、文字与雷达避让，重新检查字体图集。修正游戏控制帧率时的选项提示。增强选择调试设备、触控释放、前后台恢复和存档导入保护。
 - [预转换、验证和发送方法](docs/local-rendering.zh-CN.md)。版本号代表源码进度，未承诺所有游戏、所有场景都能稳定 30 帧。
 
@@ -94,6 +95,7 @@ The six supported game revisions are unchanged from 0.3.0. See games.tsv for sta
 - Samurai Warriors 5 now asks for fresh command and control space when a recorder exhausts a grant. Reclaim completed single-use recordings when the same recorder reuses their backing storage. Retain shared, pending and unsubmitted handles.
 - Extend optional PC texture preparation to the other five titles. Keep Samurai Warriors 5 on its own pipeline. Support extra embedded textures for Mario Kart World and Tears of the Kingdom and terrain for Mario Kart World and Ocarina of Time. Validate the pack index and individual slices and preserve live conversion.
 - Add local pipeline collection, warm-up and real-present interval diagnostics. The desktop app can compare shader request metadata against a local baseline and export counts. Publish requests only after writing the complete file.
+- Index Z-A texture lifetimes by address range. Reuse small native buffers with an exact size match after restoring the previous contents and waiting for the GPU.
 - Improve projected speech panels and glyph atlas refresh in Z-A. Clarify frame-rate settings where the game controls pacing. Improve handset selection, touch release, lifecycle handling and safe save imports.
 - See [local rendering](docs/local-rendering.md) for usage and limits. Performance depends on device and scene.
 

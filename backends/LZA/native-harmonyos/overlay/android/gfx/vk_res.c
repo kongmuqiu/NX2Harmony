@@ -241,6 +241,10 @@ typedef struct vk_img {
     struct vk_img *native_next; /* promoted-storage prefilter, protected by g_reg_mu */
     uint64_t native_storage, native_size;
 } vk_img;
+#ifdef TOTK_OHOS
+#include "vk_pool_index.h"
+static nx_span_index g_texture_spans;
+#endif
 struct vk_tex {
     uint64_t serial; tex_t t; vk_img *im;
     tex_stamp identity;
@@ -251,6 +255,9 @@ struct vk_tex {
     int canvas_window;                   /* registration cached at object creation, not on every draw */
     VkBufferView tbv;                     /* TARGET_BUFFER textures */
     VkBuffer tb_buffer; VkDeviceSize tb_offset, tb_range;
+#ifdef TOTK_OHOS
+    nx_span pool_span;
+#endif
 };
 static nvn_hmap g_by_serial = {.klen = 8};          /* serial -> vk_tex */
 static nvn_hmap g_by_storage = {.klen = sizeof(stor_key)};   /* stor_key -> vk_img (shared) */
@@ -1261,6 +1268,9 @@ static vk_tex *tex_get_inner(const tex_t *t) {
     x->identity = tex_stamp_new();
     if (vk_canvas_on) x->canvas_window = nvn_hm_get(&g_window_serials, &t->serial) != NULL;
     nvn_hm_put(&g_by_serial, &t->serial, x);
+#ifdef TOTK_OHOS
+    nx_span_insert(&g_texture_spans, &x->pool_span, (uintptr_t)t->mem, t->L.size, x);
+#endif
     if (t->d.target == 10) { pthread_mutex_unlock(&g_tex_mu); return x; }   /* buffer textures: vk_tbuf_by_id */
     x->mirrored = x->cpu_pool = tex_mirrored(t);
     stor_key k;
@@ -1321,18 +1331,39 @@ void mtl_tex_release(tex_t *t) {
     if (!t->serial) return;
     pthread_mutex_lock(&g_tex_mu);
     vk_tex *x = nvn_hm_del(&g_by_serial, &t->serial);
+#ifdef TOTK_OHOS
+    if (x) nx_span_remove(&x->pool_span);
+#endif
     nvn_hm_del(&g_window_serials, &t->serial);
     tex_drop_locked(x);
     tex_epoch_bump();   /* cached id lookups may hold it (vk_tex_by_id) */
     pthread_mutex_unlock(&g_tex_mu);
 }
+static void invalidate_pool_texture(void *ptr) {
+    vk_tex *x = ptr;
+    tex_stamp_bump(&x->identity);
+    x->csub = 0;
+    x->stamp = 0;
+    atomic_store_explicit(&x->memo_sub, 0, memory_order_relaxed);
+}
 void vk_tex_pool_gone(uintptr_t lo, uintptr_t hi) {   /* nvn_vk.c: a pool was finalised: shared images over it are dropped */
     pthread_mutex_lock(&g_tex_mu);
+#ifdef TOTK_OHOS
+    /* A district transition can release hundreds of pools together. Do not
+       chase the entire live texture registry for every one of those pools. */
+    static uint64_t calls, examined, full_slots;
+    examined += nx_span_visit(&g_texture_spans, lo, hi, invalidate_pool_texture);
+    full_slots += g_by_serial.cap;
+    if (++calls % 1024 == 0 && g_hitch_on)
+        LOGV("[pool-range] retired=%llu tested=%llu registry_slots=%llu",
+             (unsigned long long)calls, (unsigned long long)examined, (unsigned long long)full_slots);
+#else
     for (uint32_t i = 0; i < g_by_serial.cap; i++) {
         vk_tex *x = g_by_serial.vals ? g_by_serial.vals[i] : NULL;
         if (!x || (uintptr_t)x->t.mem >= hi || (uintptr_t)x->t.mem + x->t.L.size <= lo) continue;
-        tex_stamp_bump(&x->identity); x->csub = 0; x->stamp = 0; atomic_store_explicit(&x->memo_sub, 0, memory_order_relaxed);
+        invalidate_pool_texture(x);
     }
+#endif
     for (uint32_t i = 0; i < g_by_storage.cap; i++) {
         vk_img *im = g_by_storage.vals ? g_by_storage.vals[i] : NULL;
         if (!im || im->k.mem < lo || im->k.mem >= hi) continue;
