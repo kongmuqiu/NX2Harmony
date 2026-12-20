@@ -13,6 +13,8 @@ import { STANDARD_KEYS } from './StandardKeys';
 export struct PhoneControls {
   @Prop areaWidth: number = 0;
   @Prop areaHeight: number = 0;
+  @Prop screenCenterX: number = 0;
+  @Prop overlayClearance: number = 0;
   @Prop controlEnabled: boolean = true;
   @Prop resetVersion: number = 0;
   @Prop dualStick: boolean = false;
@@ -72,6 +74,21 @@ export struct PhoneControls {
 
   private keySize(): number { return Math.max(42, Math.min(54, this.areaHeight * 0.137)); }
   private stickSize(): number { return Math.max(100, Math.min(128, this.areaHeight * 0.33)); }
+  // Direct SGSR output puts the performance panel at the edge of the fitted
+  // picture. Keep Pause to the right of the 112 vp shortcut on either rotation.
+  private pillWidth(k: KeySpec): number {
+    return k.mask === 1024 ? Math.max(46, this.keySize() * 0.88) : this.keySize() * k.pill;
+  }
+  private pillX(k: KeySpec): number {
+    const width = this.pillWidth(k);
+    if (k.mask !== 1024 || this.screenCenterX <= 0 || this.areaWidth <= 0) return this.x(k.x, width);
+    return this.x((this.screenCenterX + 61 + width / 2) / this.areaWidth, width);
+  }
+  private pillY(k: KeySpec): number {
+    const compact = k.mask === 1024 && this.overlayClearance < 65 + this.pillWidth(k);
+    return this.y(compact ? 0.28 : k.y, this.keySize() * k.factor);
+  }
+
   private x(fraction: number, width: number): number {
     return Math.max(width * 0.08 + 4, Math.min(this.areaWidth - width * 1.08 - 4,
       this.areaWidth * fraction - width / 2));
@@ -85,8 +102,8 @@ export struct PhoneControls {
   private keyButton(k: KeySpec) {
     if (k.pill > 0) {
       ControlButton({ label: k.label, glyph: k.icon, tint: k.tint, padMask: k.mask, buttonSize: this.keySize() * k.factor,
-        buttonWidth: this.keySize() * k.pill, controlEnabled: this.controlEnabled && k.available, resetVersion: this.resetVersion })
-        .position({ x: this.x(k.x, this.keySize() * k.pill), y: this.y(k.y, this.keySize() * k.factor) })
+        buttonWidth: this.pillWidth(k), controlEnabled: this.controlEnabled && k.available, resetVersion: this.resetVersion })
+        .position({ x: this.pillX(k), y: this.pillY(k) })
     } else {
       ControlButton({ label: k.label, glyph: k.icon, tint: k.tint, padMask: k.mask, buttonSize: this.keySize() * k.factor,
         controlEnabled: this.controlEnabled && k.available, resetVersion: this.resetVersion })

@@ -26,7 +26,7 @@ Tears of the Kingdom, Pokémon Legends: Z-A and Kirby Star Allies also have **�
 
 Touch controls move inward when cutout or gesture area information is available. The stick range stays the same. **输出分辨率** controls output processing. Scene resolution is set by the game or by its specific rendering option.
 
-In Pokémon Legends: Z-A, the wide view keeps the minimap, compass, location markers and district name together on the left. The full city map follows its separate layout. Mario Kart World's racing layout leaves room for the lap counter, items and track map. The standard pad layout is unchanged.
+In Pokémon Legends: Z-A, the wide view keeps the minimap, compass, location markers and district name together on the left. The full city map follows its separate layout. Mario Kart World's racing layout leaves room for the lap counter, items and track map. In both layouts, the pause button leaves room for the settings shortcut and performance panel.
 
 ## Local preparation and performance
 

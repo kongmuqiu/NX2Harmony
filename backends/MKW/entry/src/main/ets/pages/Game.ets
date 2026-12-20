@@ -166,6 +166,17 @@ struct Game {
     return false;
   }
 
+  // vk_overlay_configure uses integer pixel scaling. With direct SGSR
+  // presentation the 32-column panel ends at the fitted 16:9 edge.
+  private panelClearance(): number {
+    const pixel = this.getUIContext().px2vp(1);
+    if (!(pixel > 0)) return 0;
+    const heightPx = Math.round(this.areaHeight / pixel);
+    const scale = Math.max(1, Math.min(6, Math.round(heightPx * 3 / 1100)));
+    const right = Math.min(this.areaWidth / 2, this.areaHeight * 8 / 9);
+    return right - (32 * 6 + 6) * scale * pixel;
+  }
+
   private refreshInsets(): void {
     if (!this.pageAlive || this.areaWidth <= 0 || this.areaHeight <= 0) return;
     const stamp = ++this.insetsEpoch;
@@ -602,6 +613,7 @@ struct Game {
         if (this.touchShown && !this.loading) {
           PhoneControls({ areaWidth: Math.max(1, this.areaWidth - this.insetLeft - this.insetRight),
             areaHeight: Math.max(1, this.areaHeight - this.insetBottom), dualStick: this.dualStick,
+            screenCenterX: this.areaWidth / 2 - this.insetLeft, overlayClearance: this.panelClearance(),
             standard: this.standardPad, resetVersion: this.resetVersion,
             fadeWhenIdle: this.settings.get('touch_idle') === 'on',
             controlEnabled: this.controlsForeground && !this.menuOpen && !this.showSettings && this.textAsk === undefined })
