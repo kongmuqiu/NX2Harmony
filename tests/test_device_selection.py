@@ -155,3 +155,161 @@ class TimeoutRestoration(unittest.TestCase):
         with h.keep_awake():
             pass
         self.assertEqual(h.commands, [])
+
+
+class WifiSession(unittest.TestCase):
+    """Every endpoint is synthetic. No hdc server, network or phone is used."""
+    host = "127.0.0.1:31001"
+    other = "127.0.0.1:31002"
+
+    def setUp(self):
+        from nx2h import core
+        self.core = core
+        for patch in (mock.patch.dict(device._wifi_deadlines, {}, clear=True),
+                      mock.patch.dict(core._phone_names, {}, clear=True),
+                      mock.patch.dict(device.os.environ, {device.WIFI_ENV: ""}),
+                      mock.patch.object(device.config, "local", return_value={}),
+                      mock.patch.object(device.config, "save_local"),
+                      mock.patch.object(device, "_backend_env", return_value={})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def session(self):
+        h = FakeHdc(self.host)
+        h.wifi = self.host
+        h.handshake = "NX2H_CONNECTED"
+        shell = h.shell
+
+        def answer(command, timeout=60):
+            response = shell(command, timeout)
+            if command == "echo NX2H_CONNECTED":
+                return h.handshake
+            return response
+
+        h.shell = answer
+        h.run = mock.Mock(return_value="[Info] connect OK")
+        return h
+
+    def test_accept_one_endpoint(self):
+        self.assertEqual(device.wifi_endpoint("  " + self.host.replace(":", "：") + "  "), self.host)
+        for v in (None, "", "phoneA", "::1:123", "-t", self.host + " -r", self.host + "\nhelp",
+                  self.host + ":1", self.host + "0", self.host.rsplit(":", 1)[0] + ":0"):
+            with self.subTest(v=v):
+                self.assertFalse(device.wifi_endpoint(v))
+                self.assertRaises(ValueError, self.core.connect_wifi, v)
+
+    def test_ack_without_visible_target_fails_and_backs_off(self):
+        h = self.session()
+        h.servers[""] = ["cable", self.other]
+        with mock.patch.object(device, "hdc_servers", side_effect=AssertionError("discovery")):
+            self.assertFalse(h.pick())
+            self.assertFalse(h.pick())
+        h.run.assert_called_once_with("tconn", self.host, timeout=5, with_target=False)
+        self.assertFalse(h.commands)
+        self.assertEqual(h.target, self.host)
+        device.config.save_local.assert_not_called()
+
+    def test_recheck_selected_server_and_ping(self):
+        h = self.session()
+        h.server = "local-test"
+        h.servers[h.server] = [self.other]
+
+        def show(*args, **kwargs):
+            h.servers[h.server].append(self.host)
+            return "already connected"
+
+        h.run.side_effect = show
+        self.assertEqual(h.pick(), self.host)
+        self.assertEqual(h.pick(), self.host)
+        self.assertEqual(h.run.call_count, 1)
+        self.assertEqual(h.commands[-1], (self.host, "local-test", "echo NX2H_CONNECTED"))
+        h.handshake = "[Fail] device offline"
+        self.assertFalse(h.pick())
+        self.assertEqual(h.target, self.host)
+
+    def test_authentication_failure_suppresses_automatic_retries(self):
+        h = self.session()
+        h.run.return_value = "[Fail] Unauthorized"
+        self.assertFalse(h.pick())
+        with mock.patch.object(device.time, "monotonic", return_value=1e10):
+            self.assertFalse(h.pick())
+            self.assertEqual(h.run.call_count, 1)
+            self.assertFalse(h.connect_wifi(manual=True))
+            self.assertEqual(h.run.call_count, 2)
+
+    def test_missing_tool_and_invalid_endpoint_do_not_launch_a_process(self):
+        h = self.session()
+        with mock.patch.object(h, "available", return_value=False):
+            self.assertFalse(h.pick())
+        h.wifi = h.target = "--flag"
+        self.assertFalse(h.pick())
+        h.run.assert_not_called()
+
+    def test_reconnect_does_not_replay_an_install(self):
+        h = self.session()
+        h.run.return_value = "[Fail] lost"
+        self.assertIn("lost", h.install(Path("test.hap")))
+        h.run.assert_called_once_with("install", "-r", "test.hap", timeout=600)
+
+    def test_wake_skips_wrong_target_and_restores_only_the_selected_one(self):
+        h = self.session()
+        h.servers[""] = [self.other]
+        tried = threading.Event()
+
+        def offline(*args, **kwargs):
+            tried.set()
+            return "[Fail] offline"
+
+        h.run.side_effect = offline
+        with h.keep_awake(every=60):
+            self.assertTrue(tried.wait(2))
+        self.assertFalse(h.woken.is_set())
+        self.assertTrue(all(c[0] == self.host for c in h.commands))
+        self.assertEqual(h.commands[-1][2], "power-shell timeout -r")
+
+    def test_wake_resumes_after_reconnect(self):
+        h = self.session()
+        h.servers[""] = [self.other]
+
+        def success(*args, **kwargs):
+            h.servers[""].append(self.host)
+            return "OK"
+
+        h.run.side_effect = success
+        with h.keep_awake(every=60):
+            self.assertTrue(h.woken.wait(2))
+        self.assertEqual(h.run.call_count, 1)
+        self.assertTrue(all(t == self.host for t, _, _ in h.commands))
+
+    def test_selection_is_process_only_and_does_not_replace_prior_config(self):
+        device.config.local.return_value = {"hdc": {"exe": "mock", "target": "cable"}}
+        self.core.choose_wifi(self.host)
+        self.assertEqual(device.Hdc().target, self.host)
+        self.core.choose_wifi("")
+        self.assertEqual(device.Hdc().target, "cable")
+        self.assertFalse(self.core.wifi_choice())
+        device.config.save_local.assert_not_called()
+
+    def test_failed_manual_attempt_preserves_active_choice(self):
+        self.core.choose_wifi(self.other)
+        h = self.session()
+        with mock.patch.object(self.core, "Hdc", return_value=h):
+            self.assertRaises(RuntimeError, self.core.connect_wifi, self.host)
+        self.assertEqual(self.core.wifi_choice(), self.other)
+        device.config.save_local.assert_not_called()
+
+    def test_transport_label_and_disconnect_clear_cached_name(self):
+        h = self.session()
+        h.servers[""] = [self.host]
+        h.model = mock.Mock(return_value="model")
+        with mock.patch.object(self.core, "Hdc", return_value=h):
+            self.assertEqual(self.core.phone_status(), (True, "网络 · model"))
+            self.assertEqual(self.core.phone_status(), (True, "网络 · model"))
+            h.model.assert_called_once()
+            h.servers[""] = []
+            self.assertEqual(self.core.phone_status(), (False, ""))
+            h.model.return_value = "new"
+            h.servers[""] = [self.host]
+            self.assertEqual(self.core.phone_status(), (True, "网络 · new"))
+        self.assertEqual(device.phone_detail("cable", "model"), "USB · model")
+        self.assertNotIn(self.host, device.phone_detail(self.host, ""))

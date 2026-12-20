@@ -6,6 +6,13 @@
 
 ## 尚未发布
 
+## 0.5.1 · 2026-12-20 · 桌面端手机连接
+
+- 在「环境」中可以输入指定手机的无线调试地址，支持中文全角冒号。连接经手机响应确认后才生效。关闭软件或点「恢复原选择」即可结束本次选择。
+- 断线重试只使用已选地址。不会切换到其他手机，也不会自动重放安装或推送命令。
+- 顶栏、构建和环境页同步显示连接状态。断线后重新连上会保留用户的安装选项。
+- 本次只更新 Windows 工具，沿用 0.5.0 的六款手机应用。无需重新构建已安装的游戏。
+
 ## 0.5.0 · 2026-12-20 · 游戏内设置与显示适配
 
 游戏版本和适配状态沿用 0.4.0。需要重新构建手机应用。见[使用说明](docs/in-game-settings.zh-CN.md)。
@@ -105,6 +112,13 @@
 Versions are major.minor.patch. Each names the game versions it can build (see `games.tsv`).
 
 ### Unreleased
+
+### 0.5.1 · 2026-12-20 · Desktop phone connections
+
+- The setup page can select a wireless debugging endpoint for this session. Both colon widths are accepted. The phone must respond before the selection changes.
+- Reconnection targets only the selected address. It never switches to another phone or replays installation and transfer commands.
+- The header, build page and setup checks update together. Reconnecting preserves the user's install preference.
+- This is a Windows-only update. The six phone apps from 0.5.0 do not need to be rebuilt.
 
 ### 0.5.0 · 2026-12-20 · In-game settings and display fit
 

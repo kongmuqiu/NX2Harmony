@@ -1,4 +1,5 @@
-"""The phone, through DevEco's hdc. Settings, first found wins: nx2h.local.json {"hdc": {"exe", "server", "target"}},
+"""The phone, through DevEco's hdc. A Wi-Fi target selected for this window takes precedence until cleared.
+For normal selection, first found wins: nx2h.local.json {"hdc": {"exe", "server", "target"}},
 the TOTK backend's native-harmonyos/local.ohos.env / .ps1 (TOTK_HDC, TOTK_HDC_SERVER, TOTK_HDC_TARGET), the hdc of the
 DevEco Studio in use (find_deveco). Without a target, the one connected phone is used. Once selected, a target stays
 pinned to this Hdc instance. A different local hdc server can be remembered (nx2h.local.json "hdc" "server") if it sees
@@ -14,6 +15,7 @@ import contextlib
 import copy
 import csv
 import dataclasses
+import ipaddress
 import json
 import os
 import re
@@ -72,6 +74,36 @@ def parse_size(text: str):
     the multiplication sign."""
     m = _SIZE.fullmatch(text or "")
     return landscape(int(m.group(1)), int(m.group(2))) if m else None
+
+
+WIFI_ENV = "NX2H_WIFI_TARGET"
+WIFI_BACKOFF = 20.0
+_wifi_deadlines = {}
+_wifi_guard = threading.Lock()
+PHONE_HELP = ("在手机上开启开发者模式。用数据线时打开 USB 调试并允许连接，"
+              "用 Wi-Fi 时先启用无线调试，再在环境页输入手机的调试地址。")
+
+
+def wifi_endpoint(text: str) -> str:
+    """Accept one IPv4 address and a port. No flags, hostnames, ranges or shell syntax."""
+    host, _, port = (text or "").strip().replace("：", ":").partition(":")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        return ""
+    try:
+        ip = ipaddress.IPv4Address(host)
+    except ValueError:
+        return ""
+    if str(ip) != host or ip.is_unspecified or ip.is_multicast or int(ip) == 0xffffffff:
+        return ""
+    return f"{ip}:{int(port)}"
+
+
+def phone_detail(target: str, name: str) -> str:
+    """Transport and model for the UI, without a serial number or network address."""
+    if not target:
+        return "没有连接的手机"
+    kind = "网络" if wifi_endpoint(target) or target.startswith("[") else "USB"
+    return f"{kind} · {name or '已连接（读不到型号）'}"
 
 
 def parse_targets(text: str) -> list:
@@ -491,7 +523,9 @@ class Hdc:
         self.exe = (conf.get("exe") or os.environ.get("TOTK_HDC") or env.get("TOTK_HDC")
                     or str(deveco_root() / "sdk/default/openharmony/toolchains/hdc.exe"))
         self.server = conf.get("server") or os.environ.get("TOTK_HDC_SERVER") or env.get("TOTK_HDC_SERVER") or ""
-        self.target = conf.get("target") or os.environ.get("TOTK_HDC_TARGET") or env.get("TOTK_HDC_TARGET") or ""
+        # A manual Wi-Fi choice travels to this window's build process only.
+        self.wifi = os.environ.get(WIFI_ENV, "")
+        self.target = self.wifi or conf.get("target") or os.environ.get("TOTK_HDC_TARGET") or env.get("TOTK_HDC_TARGET") or ""
 
     def available(self) -> bool:
         return Path(self.exe).is_file()
@@ -515,8 +549,40 @@ class Hdc:
     def targets(self, timeout=20) -> list:
         return parse_targets(self.run("list", "targets", timeout=timeout, with_target=False))
 
+    def _wifi_session(self) -> bool:
+        return bool(getattr(self, "wifi", "") and self.wifi == self.target)
+
+    def connect_wifi(self, *, manual=False) -> bool:
+        """Reconnect only the explicitly chosen endpoint. Never retry a build, push or install."""
+        endpoint = wifi_endpoint(self.target)
+        if not endpoint or endpoint != self.target or not self.available():
+            return False
+        key = (self.exe, self.server, endpoint)
+        if endpoint not in self.targets(timeout=3):
+            with _wifi_guard:
+                now = time.monotonic()
+                if not manual and _wifi_deadlines.get(key, 0) > now:
+                    return False
+                _wifi_deadlines[key] = now + WIFI_BACKOFF
+            reply = self.run("tconn", endpoint, timeout=5, with_target=False)
+            if re.search(r"unauthori[sz]ed|permission denied|authentication failed|未授权|拒绝授权", reply, re.I):
+                with _wifi_guard:
+                    _wifi_deadlines[key] = float("inf")
+                return False
+            if endpoint not in self.targets(timeout=3):
+                return False
+        # A server acknowledgement is insufficient. Verify that the selected
+        # target can execute a harmless command before returning it to callers.
+        if self.shell("echo NX2H_CONNECTED", timeout=3).strip() != "NX2H_CONNECTED":
+            return False
+        with _wifi_guard:
+            _wifi_deadlines.pop(key, None)
+        return True
+
     def pick(self) -> str:
         """Choose one phone once. A missing configured or previously selected phone is never replaced."""
+        if self._wifi_session():
+            return self.target if self.connect_wifi() else ""
         ts = self.targets()
         if (not ts or (self.target and self.target not in ts)) and self.discover():
             ts = self.targets()
@@ -642,8 +708,10 @@ class Hdc:
         stop = threading.Event()
 
         def wake() -> None:
+            wireless = phone._wifi_session()
             while not stop.is_set():
-                phone.shell(command, timeout=15)
+                if (not wireless or phone.connect_wifi()) and not stop.is_set():
+                    phone.shell(command, timeout=5 if wireless else 15)
                 stop.wait(every)
 
         t = threading.Thread(target=wake, name="nx2h-keep-awake", daemon=True)
@@ -655,7 +723,7 @@ class Hdc:
         finally:
             stop.set()
             if t.ident is not None:
-                t.join(timeout=20)
+                t.join(timeout=30 if phone._wifi_session() else 20)
                 if restore:
                     phone.shell(restore, timeout=20)
             if restore and report:

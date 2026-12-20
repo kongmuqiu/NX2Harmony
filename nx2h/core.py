@@ -3,10 +3,11 @@
 schema nxnative's front ends read). Nothing here reads keys or signing files."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from . import config, doctor, scan
-from .device import Hdc
+from .device import Hdc, WIFI_ENV, phone_detail, wifi_endpoint
 from .events import Events
 
 
@@ -80,16 +81,44 @@ def set_folder(kind: str, path: str) -> str:
 _phone_names = {}
 
 
+def wifi_choice() -> str:
+    return wifi_endpoint(os.environ.get(WIFI_ENV, ""))
+
+
+def connect_wifi(text: str) -> str:
+    """Called off the GUI thread. Failed attempts leave the current target untouched."""
+    endpoint = wifi_endpoint(text)
+    if not endpoint:
+        raise ValueError("请输入手机无线调试页面显示的 IPv4 地址和端口。")
+    h = Hdc()
+    if not h.available():
+        raise RuntimeError("未找到 hdc，请先检查 DevEco Studio 和 HarmonyOS SDK。")
+    h.target = endpoint
+    if not h.connect_wifi(manual=True):
+        raise RuntimeError("未能连接指定手机。请检查无线调试地址和端口，并在手机上确认调试授权。")
+    return endpoint
+
+
+def choose_wifi(endpoint: str) -> None:
+    """Called on the GUI thread after verification or when clearing a temporary choice."""
+    if endpoint:
+        if wifi_endpoint(endpoint) != endpoint:
+            raise ValueError("无线调试地址无效。")
+        os.environ[WIFI_ENV] = endpoint
+    else:
+        os.environ.pop(WIFI_ENV, None)
+    _phone_names.clear()
+
+
 def phone_status() -> tuple:
     """(connected, "model · system") for the top bar, polled every few seconds; the names are asked once per phone, and
     again at the next poll while it does not tell them (just plugged in: hdc's "need connect-key")."""
     h = Hdc()
     target = h.pick() if h.available() else ""
     if not target:
+        _phone_names.clear()
         return False, ""
-    if target not in _phone_names:
-        name = h.model()
-        if not name:
-            return True, "已连接（读不到型号）"
+    name = _phone_names.get(target) or h.model()
+    if name:
         _phone_names[target] = name
-    return True, _phone_names[target]
+    return True, phone_detail(target, name)

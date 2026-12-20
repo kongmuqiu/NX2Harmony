@@ -18,7 +18,7 @@ Before you start:
 
 **Free disk space** on the drive that holds the game backends ([Where things are](#where-things-are)): about 80 GB for Tears of the Kingdom or Pokémon Legends: Z-A, about 70 GB for Ocarina of Time, about 60 GB for Mario Kart World, about 35 GB for Kirby Star Allies and about 45 GB for Samurai Warriors 5, while that game's data is still to be prepared; 5 GB once it is. Docker Desktop keeps its images in a disk image of its own, on top of that; for Samurai Warriors 5 its drive also needs room for a copy of the 16 GB card while the RomFS is merged and for the shader seed's work volume (about 21 GB), both removed afterwards.
 
-**A HarmonyOS phone** and a USB data cable ([Set up the phone](#set-up-the-phone)).
+**A HarmonyOS phone** connected through USB or wireless debugging ([Set up the phone](#set-up-the-phone)).
 
 **A Huawei account** registered as a developer, with real-name verification. The program signs each game with it ([Signing](#signing)).
 
@@ -76,11 +76,14 @@ Starting the program:
 
 ## Set up the phone
 
-1. Settings → About phone: tap the version number several times until developer mode turns on.
-2. Settings → System → Developer options: turn on USB debugging.
-3. Connect the phone to the PC with a data cable and allow debugging when the phone asks.
+Tap the version number in Settings → About phone until developer mode turns on. Open Settings → System → Developer options and choose a connection.
 
-The top bar of the program then shows the phone's model and system (**手机未连接**, phone not connected, while there is none); it looks again every 5 seconds. Connect one phone at a time: with several, the program cannot tell which to use (unless `nx2h.local.json` names one under `"hdc"` → `"target"`). When DevEco Studio runs its own hdc server, the program finds the phone there too and remembers that server.
+- **USB** — Enable USB debugging, connect the phone to the PC with a data cable and allow debugging on the phone.
+- **Wi-Fi** — Join the same local network on both devices and enable wireless debugging if supported. Open **环境** (setup) → **无线连接…** (wireless connection). Enter the phone's IPv4 debugging address and port as `address:port`. Confirm any authorization request on the phone. The app changes its selection only after the requested phone responds.
+
+The top bar and setup page show the connection type, model and system. Status is checked every five seconds. When a wireless address is selected, retries use that address only. They do not switch phones, repeat an install or resend files. If authorization is denied, check the phone and retry from the setup page. Enter the new endpoint if the address or port changes.
+
+The selection applies only to this session and its builds. Choose **恢复原选择** (restore previous selection) or exit the app to clear the override. This leaves the phone's debugging settings and DevEco Studio connections alone. Without a manual choice, the app uses its original configuration or the only connected phone. For several phones, a target can also be selected under `hdc.target` in the local `nx2h.local.json` file.
 
 You do not have to keep the screen awake yourself: from signing until the game opens, the build wakes the phone every 20 seconds and holds its screen on; afterwards, also after an error or **停止** (stop), the phone gets its own screen-off time back. Keep the cable in until the game opens.
 

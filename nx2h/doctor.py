@@ -20,7 +20,7 @@ from typing import Callable, Optional
 from . import config
 from . import device
 from . import proc
-from .device import Hdc
+from .device import Hdc, PHONE_HELP, phone_detail
 
 DOCKER_DESKTOP = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Docker" / "Docker" / "Docker Desktop.exe"
 DOCKER_SETTINGS = Path(os.environ.get("APPDATA", "")) / "Docker" / "settings-store.json"
@@ -843,9 +843,8 @@ def checks() -> list:
                 continue
             out.append(Check("disk", f"磁盘空间（{drive} 至少 {gb} GB）", free >= gb, f"{drive} 剩余 {gb_text(free, gb)} GB"))
     tgt = hdc.pick() if hdc.available() else ""
-    detail = "没有连接的手机" if not tgt else (hdc.model() or "已连接（读不到型号）")
-    out.append(Check("phone", "鸿蒙手机已连接（开发者模式 + USB 调试）", bool(tgt), detail, None,
-                     "手机：设置 → 关于手机 → 连点版本号打开开发者模式；系统 → 开发者选项 → 打开 USB 调试；用数据线连电脑并允许调试"))
+    detail = phone_detail(tgt, hdc.model() if tgt else "")
+    out.append(Check("phone", "鸿蒙手机连接（USB 或网络）", bool(tgt), detail, None, PHONE_HELP))
     return out
 
 
