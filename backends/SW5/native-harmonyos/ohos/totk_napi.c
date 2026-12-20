@@ -694,6 +694,7 @@ static napi_value CancelTouchPointer(napi_env env, napi_callback_info info) { re
 __attribute__((weak)) void totk_ohos_pad_key(int bit, int down);
 __attribute__((weak)) int totk_ohos_gamepad_status(char *name, size_t cap);
 __attribute__((weak)) void ohos_feedback_foreground(int on);
+__attribute__((weak)) void vk_pcache_background(int background);
 __attribute__((weak)) void ohos_gamepad_clear(void);
 __attribute__((weak)) void totk_ohos_touch_foreground(int on);
 /* setPadKey(bit, down): a controller key the game page receives itself (Select / View as Minus, bit 11). */
@@ -765,6 +766,9 @@ static napi_value SetForeground(napi_env env, napi_callback_info info) {
     if (totk_ohos_touch_foreground) totk_ohos_touch_foreground(on);
     if (!on && ohos_gamepad_clear) ohos_gamepad_clear();
     if (ohos_feedback_foreground) ohos_feedback_foreground(on);
+    /* The saver thread owns extraction and file IO. A background notification
+     * requests a checkpoint without blocking ArkUI. Safe before GPU startup. */
+    if (vk_pcache_background) vk_pcache_background(!on);
     return undefined(env);
 }
 static napi_value IsStarted(napi_env env, napi_callback_info info) {

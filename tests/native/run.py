@@ -22,6 +22,7 @@ for t in [
     "test_pool_reuse.py",
     "test_pool_restore.py",
     "test_pool_remap.py",
+    "test_pso_progress.py",
     "test_mesh_policy.py",
     "test_overlay_times.py",
     "test_mesh_persistence.py",

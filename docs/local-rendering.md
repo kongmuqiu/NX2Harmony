@@ -62,6 +62,12 @@ python nx2h.py shaders --clear-baseline
 
 An explicit baseline stores local salted tags scoped to device, application and revision. Scans never replace it. Clearing it leaves the phone unchanged. Summaries omit raw names, request data, signed package identifiers and device addresses. Keep caches, shader requests, saves, game icons, game data and builds private.
 
+### Resuming local warm-up
+
+Each game records successful pipeline creations during play. When the game moves to the background, HarmonyOS asks the cache thread to save asynchronously. An immediate process kill can interrupt the last write.
+
+Automatic warm-up keeps one matching list per driver cache, up to about 12.4 MiB. On restart, the renderer validates the list, progress marker and driver cache and checks that the original pipeline keys still occur in order. Higher use counts and newly appended keys retain completed work within the current scheduling budget. New keys count only after successful creation. Damaged files, incompatible caches or reordered keys can require new work. Explicit lists retain their existing validation rules.
+
 Where supported, local pipeline warm-up reuses previously encountered, reconstructible states. A new area can still create pipelines. Compare first visits with repeat visits and test long sessions. Measure running, racing and combat with actual game presents. Exclude stationary screens, menus and animation interpolation from gameplay claims. Review long frames, skipped draws and visual correctness in addition to averages.
 
 The additional host regression checks run on Linux with GCC, Python and zlib development files via `python3 -I -B tests/native/run.py`. They use synthetic inputs.

@@ -4284,7 +4284,12 @@ static uint32_t pipe_write_mask(const pipe_key *k) {   /* the key's channel mask
     for (unsigned i = 0; i < 8; i++) if (!(outputs >> i & 1)) mask &= ~(0xfu << (4 * i));
     return mask;
 }
+/* Keep the validated upstream marker format and saver. Publish a copy
+ * of its exact input list when the driver's snapshot succeeds. */
+#define vk_pipeline_keys_saved nx_pso_original_saved
 #include "vk_pso_runtime.inc"
+#undef vk_pipeline_keys_saved
+#include "vk_pso_progress.h"
 #include "vk_pso_plan.h"
 
 /* Both fast-link and ordinary publication run this with g_pq_mu held. Keep the
@@ -4938,6 +4943,10 @@ void vk_pipeline_prewarm(void) {
     int automatic = local && !path && current_cache && g_pso_collect && g_pso_count;
     if (automatic) path = g_pso_path;
     pso_record *records = path && (!enable || atoi(enable)) ? pso_read(path, &g_pw_total, g_pw_digest) : NULL;
+    const char *cache = vk_pcache_current_path();
+    if (cache) snprintf(g_pw_path, sizeof g_pw_path, "%s.pso-state", cache);
+    g_pw_started = host_now_ns();
+    nx_pso_restore_history(automatic, records);
     uint32_t *slots = NULL;
     if (automatic && records) {
         const uint32_t budget = 1024u;
@@ -4948,13 +4957,8 @@ void vk_pipeline_prewarm(void) {
         LOGV("[pso-local] startup %u/%u graphics states; complete=%d", g_pw_total, g_pso_count, g_ohos_wait_for_pso);
     }
     if (path && (!enable || atoi(enable)) && !records) LOGV("[pso-prewarm] rejected unreadable/incompatible/checksum-failed list: %s", path);
-    const char *cache = vk_pcache_current_path();
-    if (cache) snprintf(g_pw_path, sizeof g_pw_path, "%s.pso-state", cache);
-    g_pw_started = host_now_ns();
-    pso_restore();
-    /* pso_restore loads the full validated bitmap and counts a prefix. The
-     * automatic schedule can include later original indices instead. */
     if (slots) g_pw_completed = nx_pso_resumed(slots, g_pw_total, g_pw_done);
+    else if (automatic && records) g_pw_completed = nx_pso_prefix_done(g_pw_total);
     pipe_ent *head = NULL, *tail = NULL;
     if (records && g_pw_total > g_pw_completed && compile_threads()) {
         for (int priority = 1; priority >= 0; priority--) for (uint32_t j = 0; j < g_pw_total; j++) {
