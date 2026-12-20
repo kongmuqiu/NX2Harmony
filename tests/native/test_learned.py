@@ -1,9 +1,12 @@
 from pathlib import Path
-import os, subprocess, tempfile
+import os
+import subprocess
+import tempfile
 
 r = Path(__file__).resolve().parents[2]
 headers = [
-    r / "backends" / name / "native-harmonyos/overlay/android/gfx" for name in ["OOT", "NativeGames-harmonyos"]
+    r / "backends" / name / "native-harmonyos/overlay/android/gfx"
+    for name in ["OOT", "NativeGames-harmonyos"]
 ]
 assert len({(p / "vk_learned_bc.h").read_bytes() for p in headers}) == 1
 with tempfile.TemporaryDirectory(prefix="render-lab-") as dd:
@@ -45,4 +48,41 @@ with tempfile.TemporaryDirectory(prefix="render-lab-") as dd:
     p.write_bytes(z)
     run("corrupt")
     assert p.read_bytes() == z
-print("bounded cache and concurrent append, restart, disabled mode, partial tail and bad slice OK")
+    p.write_bytes(data)
+    prog = d / "with-reserve"
+    subprocess.run(
+        [
+            "gcc",
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Werror",
+            "-Wextra",
+            "-pthread",
+            "-DNXBC_SMALL_STORE=3800",
+            "-DNXBC_SMALL_ITEM=64",
+            "-I",
+            str(headers[1]),
+            str(r / "tests/native/test_learned.c"),
+            "-o",
+            str(prog),
+        ],
+        check=True,
+    )
+    supplementary = d / "check.learn-small-v1.bin"
+    run("small-add")
+    delta = supplementary.read_bytes()
+    assert len(delta) == 48 + 64
+    run("small-read")
+    assert supplementary.read_bytes() == delta
+    supplementary.write_bytes(delta + b"partial")
+    run("small-tail")
+    assert supplementary.read_bytes() == delta + b"partial"
+    for invalid in (b"unknown", b"X" * 3801):
+        supplementary.write_bytes(invalid)
+        run("small-unknown")
+        assert supplementary.read_bytes() == invalid
+    assert p.read_bytes() == data
+print(
+    "bounded cache and concurrent append, restart, disabled mode, partial tail and bad slice OK"
+)

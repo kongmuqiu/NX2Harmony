@@ -53,6 +53,12 @@ class Source(unittest.TestCase):
                     warnings.simplefilter("error")
                     compile(p.read_text(encoding="utf-8"), str(p), "exec")
 
+    def test_cli_reports_running_version(self):
+        root = Path(__file__).resolve().parents[1]
+        result = subprocess.run([sys.executable, "-B", str(root / "nx2h.py"), "--version"],
+                                cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=20, check=True)
+        self.assertEqual(result.stdout.strip(), "NX2Harmony " + __version__)
+
     def test_version_is_the_changelog_top(self):
         top = re.search(r"^## (\d+\.\d+\.\d+)", (REPO / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
         self.assertIsNotNone(top)

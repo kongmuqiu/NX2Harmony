@@ -231,9 +231,11 @@ typedef struct vk_img {
     int blk_rt;     /* block-compressed, created BLOCK_TEXEL_VIEW_COMPATIBLE | EXTENDED_USAGE with attachment usage */
     void *bc_aux;   /* HarmonyOS, no BC: the block image the game renders this BC texture through (bc_aux_view) */
     int mipdrop;    /* HarmonyOS: a BC texture decoded without its top level (half size, levels - 1; TOTK_OHOS_BC_HALF_MB) */
+    uint64_t bc_pool;       /* Image reuse also requires the same pool registration and layout. */
+    uint32_t bc_stride; int bc_flags, bc_block_h;
     uint64_t share_hash;   /* HarmonyOS: content hash of the guest bytes at the last upload (0: unknown); bc_share_lookup */
     int parked; struct vk_img *park_newer, *park_older;   /* totk-ohos TOTK_OHOS_BC_SHARE_KEEP_MB: registered with no texture object, in the bcpark LRU */
-    uint64_t park_bytes;   /* totk-ohos: im->mem.size when parked (what g_park_bytes counts for it; an in-place upgrade may change mem) */
+    uint64_t park_bytes, park_frame;   /* totk-ohos: im->mem.size when parked (what g_park_bytes counts for it; an in-place upgrade may change mem) */
     VkFormat lst[2]; int nlst;   /* nlst > 0: created with this view-format list (keeps UBWC), not every format */
     struct vk_img *native, *scene_scratch; /* host siblings retire with this backing */
     struct vk_img *scene_aa[3]; /* crop-sized SMAA storage, same deferred retirement */
@@ -326,9 +328,46 @@ static int bc_to_etc(uint32_t fmt, int kind, const uint8_t *blocks, size_t pitch
     atomic_fetch_add_explicit(&g_etc_blocks, (uint64_t)(pw / 4) * (ph / 4), memory_order_relaxed);
     return atomic_load(&j.bad) ? -1 : 0;
 }
+/* The 5120-square BC4 atlas is rebuilt on each load. Keep checking existing entries,
+   but do not let another transient mip chain consume the private R8/RG8 disk budget. */
+static int bc_transient_atlas(const nvn_texdesc *d) {
+    return d->format == NVN_FORMAT_RGTC1_UNORM && d->width == 5120 && d->height == 5120;
+}
+typedef struct {
+    uint32_t fmt, width, height, band;
+    const uint8_t *src;
+    uint8_t *dst;
+    size_t pitch, stride;
+    _Atomic int failed;
+} bc_band_job;
+static void bc_decode_band(unsigned index, void *arg) {
+    bc_band_job *j = arg;
+    uint32_t first = index * j->band, rows = MINV(j->band, j->height - first);
+    if (nvn_bc_decode(j->fmt, j->src + (size_t)(first / 4) * j->pitch, j->pitch,
+                      j->width, rows, j->dst + (size_t)first * j->stride, j->stride))
+        atomic_store_explicit(&j->failed, 1, memory_order_relaxed);
+}
+/* A band starts on a whole block row. Only the final band has a partial bottom edge.
+   upload_pool_run joins the helpers before the staging pointer escapes to the GPU. */
+static int bc_decode_upload(uint32_t fmt, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h,
+                            uint8_t *dst, size_t stride) {
+    if (fmt < NVN_FORMAT_RGTC1_UNORM || fmt > NVN_FORMAT_RGTC2_SNORM ||
+        !w || w > 16384 || h < 8 || h > 16384 || !stride || stride > 32768 ||
+        stride * h < UPLOAD_POOL_MIN_BYTES || !upload_pool_helpers())
+        return nvn_bc_decode(fmt, src, pitch, w, h, dst, stride);
+    size_t row = stride * 4;
+    uint32_t band = 4u * (uint32_t)((UPLOAD_POOL_RUN_BYTES + row - 1) / row);
+    bc_band_job j = {fmt, w, h, band, src, dst, pitch, stride, 0};
+    upload_pool_run((h + band - 1) / band, bc_decode_band, &j);
+    return atomic_load_explicit(&j.failed, memory_order_relaxed) ? -1 : 0;
+}
 #define NXBC_TITLE "totk"
 #define NXBC_USE_LOCAL 1
+#define NXBC_SMALL_STORE ((size_t)4 << 20)
+#define NXBC_SMALL_ITEM ((size_t)256 << 10)
 #include "vk_pc_bc.h"
+#undef NXBC_SMALL_ITEM
+#undef NXBC_SMALL_STORE
 #undef NXBC_USE_LOCAL
 #undef NXBC_TITLE
 static _Atomic uint64_t g_fmt_bytes[256], g_fmt_count[256];   /* live image memory by NVN format (the GPU-memory kill line) */
@@ -1137,6 +1176,7 @@ static void upload_inner(vk_tex *x) {
     }
     VkBuffer sb; VkDeviceSize so; uint8_t *stg = vk_transient(total ? total : 16, 16, &sb, &so);
     VkBufferImageCopy *regions = calloc((size_t)im->levels * im->layers, sizeof *regions); int nr = 0;
+    if (!regions) { im->share_hash = 0; RED(8, "texture upload region allocation failed"); return; }
     /* With helpers, block-linear subresources are only collected here and decoded together below. */
     if (!linear) upload_threads_refresh();
     int pooled = !linear && !bc && upload_pool_helpers();
@@ -1159,11 +1199,11 @@ static void upload_inner(vk_tex *x) {
                     if (nxbc_lookup(t->d.format, etc, 0, blocks + (size_t)s * pitch * rows, pitch, w, h,
                                     stg + off + s * slice, slice)) continue;
                     uint64_t live_start = host_now_ns();
-                    uint8_t *learned = nxbc_local_scratch(t->d.format, slice);
+                    uint8_t *learned = bc_transient_atlas(&t->d) ? NULL : nxbc_local_scratch(t->d.format, slice);
                     uint8_t *upload_dst = stg + off + s * slice;
                     uint8_t *converted = learned ? learned : upload_dst;
                     bad = etc >= 0 ? bc_to_etc(t->d.format, etc, blocks + (size_t)s * pitch * rows, pitch, w, h, stg + off + s * slice)
-                                   : nvn_bc_decode(t->d.format, blocks + (size_t)s * pitch * rows, pitch, w, h, converted, (size_t)w * bc_bpp);
+                                   : bc_decode_upload(t->d.format, blocks + (size_t)s * pitch * rows, pitch, w, h, converted, (size_t)w * bc_bpp);
                     if (learned) {
                         if (bad) free(learned);
                         else {
@@ -1186,7 +1226,7 @@ static void upload_inner(vk_tex *x) {
             if (linear) { size_t stride = nvn_tex_linear_stride(&t->d); bad = 0; for (size_t r = 0; r < rows * z; r++) memcpy(stg + off + r * pitch, t->mem + r * stride, pitch); }
             else if (pooled) { subs[ns++] = (upload_sub){l, y, stg + off, pitch}; bad = 0; }
             else bad = nvn_deswizzle(&t->d, l + im->mipdrop, y, t->mem, stg + off, pitch);
-            if (bad) { RED(8, "deswizzle failed: format %#x target %d", t->d.format, t->d.target); free(regions); return; }
+            if (bad) { RED(8, "deswizzle failed: format %#x target %d", t->d.format, t->d.target); im->share_hash = 0; free(regions); return; }
             regions[nr++] = (VkBufferImageCopy){.bufferOffset = so + off, .imageSubresource = {im->aspect, l, y, 1}, .imageExtent = {w, h, z}};
             off += (pitch * rows * z + 15) & ~(size_t)15;
         }
@@ -1194,7 +1234,7 @@ static void upload_inner(vk_tex *x) {
     if (pooled) {
         int bad = upload_pool_deswizzle(&t->d, t->mem, subs, ns, UPLOAD_POOL_MIN_BYTES);
         free(subs);
-        if (bad) { RED(8, "deswizzle failed: format %#x target %d", t->d.format, t->d.target); free(regions); return; }
+        if (bad) { RED(8, "deswizzle failed: format %#x target %d", t->d.format, t->d.target); im->share_hash = 0; free(regions); return; }
     }
     if (nr) {
         if (vk_gpuprof_on) vk_gpuprof_scope_begin(cb, "upload");
@@ -1224,24 +1264,12 @@ static void tex_drop_locked(vk_tex *x) {
     if (x->tbv) retire_bview(x->tbv, x->tb_buffer);
     if (x->im) {
         if (x->im->shared) {
-            if (--x->im->refs == 0) {
-#ifdef TOTK_OHOS
-                /* A BC image shared by bc_share_register goes as soon as its last texture object does, like an unshared
-                   one: kept idle for the sweep (150-600 submissions), the textures a load throws away piled up past the
-                   system's GPU-memory kill line (r4). Sharing then only helps objects that overlap in time.
-                   totk-ohos TOTK_OHOS_BC_SHARE_KEEP_MB > 0: parked instead, in a bounded LRU (bcpark_put). */
-                if ((x->im->k.fcls & 0xF0000000u) == 0xB0000000u && !x->im->wbrefs) {
-                    if (!bcpark_put(x->im)) {
-                        stor_key k = x->im->k;
-                        if (nvn_hm_get(&g_by_storage, &k) == x->im) nvn_hm_del(&g_by_storage, &k);
-                        retire_img(x->im);
-                    }
-                } else
-#endif
-                x->im->idle_sub = vk_submit_serial();
-            }
+            if (--x->im->refs == 0) x->im->idle_sub = vk_submit_serial();
         }
-        else if (x->im->wbrefs) x->im->orphan = 1;   /* a rendering waiting for write-back keeps it */
+        else if (x->im->wbrefs) x->im->orphan = 1;
+#ifdef TOTK_OHOS
+        else if (x->im->bc_pool && bcpark_put(x->im)) { /* ownership transferred to the idle list */ }
+#endif
         else retire_img(x->im);
     }
     retire_host(x);
@@ -1267,25 +1295,27 @@ static void churn_note(const tex_t *t) {
     }
     g_churn_seen[h].mem = mem; g_churn_seen[h].size = size; g_churn_seen[h].fmt = (uint32_t)t->d.format; g_churn_seen[h].wh = wh; g_churn_seen[h].frame = fr;
 }
-/* Re-created BC texture objects share one image (r3: ~88% of the ~600 new BC texture objects per 300 frames in a static
-   scene lie over storage that had an identical image moments ago; each was decoded, ETC2-encoded and uploaded again).
-   A CPU-pool BC texture is keyed by its storage and layout (address, size, extent, levels, target, format: a key
-   stor_key_of never makes, block formats are refused there) and registered as a shared image; a new texture object
-   with the same key takes that image when the guest bytes hash to what the image was last uploaded from, else it gets
-   its own image as before (a texture streamed into the same slot). Images the GPU has written, BC render targets
-   (bc_aux) and ones held for write-back are never shared. An image goes when its last texture object does
-   (tex_drop_locked), not after the shared-image idle time, so only objects that overlap in time share.
-   Off by default (r4, 2026-11-08: that run stalled during the load and never reached the world; not yet
-   understood). TOTK_OHOS_BC_SHARE=1 turns it on for testing. TOTK_OHOS_BC_SHARE_KEEP_MB (r6, below bc_share_usable)
-   keeps a bounded amount of such images after their last texture object. */
+/* A new compressed texture may take over an idle image only after its last holder is gone.
+   Address and extent find candidates. Verify the registration, layout and content before
+   transferring ownership. A GPU write, block render target or pending write-back excludes it.
+   TOTK_OHOS_BC_SHARE=0 disables reuse. A zero retention budget also disables registration. */
 static uint64_t g_bcshare_hits, g_bcshare_bytes, g_bcshare_miss, g_bcshare_reg;
 static int bcshare_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("TOTK_OHOS_BC_SHARE"); on = e && !strcmp(e, "1");   /* opt-in: the r4 trial never reached the world */ LOGV("TOTK_OHOS_BC_SHARE=%d: re-created BC texture objects %s", on, on ? "share the image of identical storage and content" : "each get their own image and upload"); }
+    if (on < 0) {
+        const char *e = getenv("TOTK_OHOS_BC_SHARE");
+        on = !e || !*e || !strcmp(e, "1");
+        LOGV("TOTK_OHOS_BC_SHARE=%d: idle BC and ASTC 8x6 reuse", on);
+    }
     return on;
 }
 static int bc_share_key(const tex_t *t, stor_key *k) {
-    if (!t->mem || !t->L.size || !vk_fmt_bc_unpacked(t->d.format)) return 0;
+    if (!t->mem || !t->L.size || !t->pool || t->pool->host || t->d.samples > 1 ||
+        bc_transient_atlas(&t->d)) return 0;
+    /* The camera also re-creates native ASTC 8x6 arrays. The exact NVN format in
+       fcls keeps UNORM and sRGB separate, even when the guest bytes coincide. */
+    if (!vk_fmt_bc_unpacked(t->d.format) &&
+        t->d.format != NVN_FORMAT_RGBA_ASTC_8x6 && t->d.format != NVN_FORMAT_RGBA_ASTC_8x6_SRGB) return 0;
     int bw = 1, bh = 1, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!bpb) return 0;
     memset(k, 0, sizeof *k);
@@ -1294,35 +1324,52 @@ static int bc_share_key(const tex_t *t, stor_key *k) {
     k->samples = 1; k->bpb = (uint32_t)bpb; k->fcls = 0xB0000000u | (uint32_t)t->d.format;
     return 1;
 }
-static int bc_share_usable(const vk_img *g) { return g && g->shared && !g->gpu_written && !g->bc_aux && !g->wbrefs && g->share_hash; }
-/* totk-ohos TOTK_OHOS_BC_SHARE_KEEP_MB=<MiB> (r6; default 0 = r5 above). The game destroys a re-created BC texture
-   object before it creates the new one (2026-11-15 m17-share1: 17 of ~117 re-created objects a window found the image
-   still there), so with TOTK_OHOS_BC_SHARE=1 and KEEP_MB > 0 a registered image whose last texture object goes is
-   parked instead of retired: it stays in the registry under its key (storage address and size, extent, levels, target,
-   format) with no holder, and a new texture object of that key whose guest bytes hash to the image's content takes it
-   back (bc_share_lookup: no decode, ETC2 encode or upload). Only images that can be shared are parked (bc_share_usable:
-   not GPU-written, no BC render target, no write-back hold, content hash known); one bigger than the whole budget is
-   retired as before. The parked images are an LRU bounded by their device memory (<= KEEP_MB MiB, the least recently
-   parked goes first); the idle sweep leaves them to it, and a changed content at the key (bc_share_register) or the
-   pool's end (vk_tex_pool_gone) retires one. Every eviction is the ordinary deferred retirement (retire_img: destroyed
-   once the GPU is past the submission being recorded then), never an immediate free.
-   Memory pressure (vk_res_sweep, after each commit): while the backend's Vulkan memory, every purpose with the pools
-   (the total of the "memory Vulkan bytes" line), is above TOTK_OHOS_BC_SHARE_KEEP_PRESSURE_MB (default 2800 MiB; the
-   world was at 2336-2398 MiB on 2026-11-15, GL 1.75-1.85 GB in the 2026-11-14 plan, the kill line ~3.0-3.3 GB), every
-   parked image goes and none is parked. KEEP_PRESSURE_MB=0: the idle sweep's own test instead (TOTK_OHOS_IDLE_PRESSURE_MB / _POOLS), which
-   with its defaults (pools counted, 2200 MiB) holds in the whole world and so parks nothing there. r4 kept such images
-   for the idle sweep with no bound and never reached the world; the budget is the bound here. */
+static int bc_share_usable(const vk_img *g) {
+    return g && g->bc_pool && !g->refs && !g->orphan && !g->gpu_written &&
+           !g->bc_aux && !g->wbrefs && g->share_hash;
+}
+/* Idle compressed images start with a 32 MiB limit. Pressure, pool retirement and
+   replacement retire them with normal GPU fences. g_tex_mu protects the list and counters. */
 static vk_img *g_park_newest, *g_park_oldest;
 static uint64_t g_park_n, g_park_bytes, g_park_vk_bytes; static int g_park_pressed;   /* now */
-static uint64_t g_park_hits, g_park_hit_bytes, g_park_put, g_park_ev_size, g_park_ev_press, g_park_ev_stale, g_park_refused;   /* this window */
+static uint64_t g_park_hits, g_park_hit_bytes, g_park_put, g_park_ev_size, g_park_ev_press, g_park_ev_stale, g_park_ev_idle, g_park_refused;   /* this window */
+/* Count reuse and capacity evictions separately from the periodic diagnostic counters.
+   A stream of unique textures alone cannot grow the budget. Explicit limits stay fixed. */
+enum { BC_IDLE_FRAMES = 300, BC_HOT_WINDOW = 60, BC_BASE_MB = 32, BC_BURST_MB = 64, BC_HOT_EVENTS = 16 };
+static uint64_t bcpark_frame(void) {
+    /* Submission counts vary sharply between the world, map and camera. */
+    return &g_frame_pub ? __atomic_load_n(&g_frame_pub, __ATOMIC_RELAXED) : vk_submit_serial();
+}
+static struct {
+    int adaptive, burst;
+    uint64_t since, last_large;
+    unsigned hits, drops;
+} g_park_load;
+static void bcpark_note(int hit) {
+    if (!g_park_load.adaptive || g_park_load.burst) return;
+    uint64_t now = bcpark_frame();
+    if (now - g_park_load.since >= BC_HOT_WINDOW) {
+        g_park_load.since = now;
+        g_park_load.hits = g_park_load.drops = 0;
+    }
+    if (hit) g_park_load.hits++;
+    else g_park_load.drops++;
+    if (g_park_load.hits >= BC_HOT_EVENTS && g_park_load.drops >= BC_HOT_EVENTS) {
+        g_park_load.burst = 1;
+        g_park_load.last_large = now;
+    }
+}
 static long bckeep_mb(void) {
     static long mb = -1;
     if (mb < 0) {
-        const char *e = getenv("TOTK_OHOS_BC_SHARE_KEEP_MB"); mb = e && *e ? atol(e) : 0; if (mb < 0) mb = 0;
+        const char *e = getenv("TOTK_OHOS_BC_SHARE_KEEP_MB");
+        mb = e && *e ? atol(e) : BC_BASE_MB;
+        if (mb < 0) mb = 0;
+        g_park_load.adaptive = (!e || !*e) && bcshare_on();
         if (mb && !bcshare_on()) { LOGV("TOTK_OHOS_BC_SHARE_KEEP_MB=%ld ignored: TOTK_OHOS_BC_SHARE is off", mb); mb = 0; }
-        else if (e && *e) LOGV("TOTK_OHOS_BC_SHARE_KEEP_MB=%ld: %s", mb, mb ? "shared BC images whose last texture object went are parked (LRU) for re-created objects" : "shared BC images go with their last texture object (r5)");
+        else if (e && *e) LOGV("TOTK_OHOS_BC_SHARE_KEEP_MB=%ld", mb);
     }
-    return mb;
+    return g_park_load.burst ? BC_BURST_MB : mb;
 }
 static long bckeep_pressure_mb(void) {
     static long mb = -1;
@@ -1345,17 +1392,27 @@ static void bcpark_evict(vk_img *im) {   /* g_tex_mu held: out of the LRU and th
     if (nvn_hm_get(&g_by_storage, &k) == im) nvn_hm_del(&g_by_storage, &k);
     retire_img(im);
 }
-/* g_tex_mu held, tex_drop_locked: a registered BC image just lost its last texture object. 1: parked (still registered);
-   0: the caller retires it as r5 does. */
+/* Only idle compressed images enter this list. A long-lived texture can refer to the same guest
+   bytes while a second series of short-lived views reuse their own private image. */
 static int bcpark_put(vk_img *im) {
-    long mb = bckeep_mb(); if (!mb) return 0;
+    long mb = bckeep_mb();
+    if (!mb || im->parked || im->shared || !bc_share_usable(im)) return 0;
     uint64_t cap = (uint64_t)mb << 20; stor_key k = im->k;
-    if (im->parked || !bc_share_usable(im) || nvn_hm_get(&g_by_storage, &k) != im) return 0;
-    if (g_park_pressed || im->mem.size > cap) { g_park_refused++; return 0; }
+    if (g_park_pressed || !im->mem.size || im->mem.size > cap) { g_park_refused++; return 0; }
+    vk_img *old = nvn_hm_get(&g_by_storage, &k);
+    if (old) {
+        if (!old->parked || old->wbrefs || old->refs) return 0;
+        bcpark_evict(old); g_park_ev_stale++;
+    }
+    im->shared = 1;
+    im->park_frame = bcpark_frame();
+    nvn_hm_put(&g_by_storage, &k, im);
     im->park_newer = NULL; im->park_older = g_park_newest;
     if (g_park_newest) g_park_newest->park_newer = im; else g_park_oldest = im;
     g_park_newest = im; im->parked = 1; im->park_bytes = im->mem.size; g_park_n++; g_park_bytes += im->park_bytes; g_park_put++;
-    while (g_park_bytes > cap && g_park_oldest && g_park_oldest != im) { bcpark_evict(g_park_oldest); g_park_ev_size++; }
+    while (g_park_bytes > cap && g_park_oldest && g_park_oldest != im) {
+        bcpark_evict(g_park_oldest); g_park_ev_size++; bcpark_note(0);
+    }
     return 1;
 }
 /* g_tex_mu held, vk_res_sweep after each commit: vk_bytes is every purpose's Vulkan memory, idle_pressed the idle sweep's test. */
@@ -1364,17 +1421,35 @@ static void bcpark_pressure(uint64_t vk_bytes, int idle_pressed) {
     if (!bckeep_mb()) return;
     long mb = bckeep_pressure_mb();
     g_park_pressed = mb ? vk_bytes > (uint64_t)mb << 20 : idle_pressed;
-    if (g_park_pressed) while (g_park_oldest) { bcpark_evict(g_park_oldest); g_park_ev_press++; }
+    uint64_t now = bcpark_frame();
+    if (g_park_pressed) {
+        while (g_park_oldest) { bcpark_evict(g_park_oldest); g_park_ev_press++; }
+    } else {
+        /* Bound routine trimming work per submission. The oldest node is the first to expire. */
+        for (int i = 0; i < 8 && g_park_oldest &&
+             now - g_park_oldest->park_frame >= BC_IDLE_FRAMES; i++) {
+            bcpark_evict(g_park_oldest); g_park_ev_idle++;
+        }
+    }
+    if (g_park_bytes > ((uint64_t)BC_BASE_MB << 20)) g_park_load.last_large = now;
+    if (g_park_pressed || (g_park_load.burst && now - g_park_load.last_large >= BC_IDLE_FRAMES)) {
+        g_park_load.burst = 0;
+        g_park_load.hits = g_park_load.drops = 0;
+        g_park_load.since = now;
+    }
 }
-/* g_tex_mu held. 1: x now holds a shared image with identical content (no upload needed). */
+/* g_tex_mu held. Transfer a matching idle image into exclusive use. */
 static int bc_share_lookup(vk_tex *x, const tex_t *t) {
-    stor_key k; if (!bcshare_on() || !bc_share_key(t, &k)) return 0;
+    stor_key k; if (!bckeep_mb() || !bc_share_key(t, &k)) return 0;
     vk_img *g = nvn_hm_get(&g_by_storage, &k);
-    if (!g) return 0;
+    if (!g || !g->parked || !g->shared || !bc_share_usable(g)) return 0;
     uint64_t h = 0;
-    if (bc_share_usable(g) && (h = tex_content_hash(t->mem, (size_t)t->L.size)) == g->share_hash) {
-        if (g->parked) { bcpark_unlink(g); g_park_hits++; g_park_hit_bytes += t->L.size; }   /* totk-ohos TOTK_OHOS_BC_SHARE_KEEP_MB */
-        g->refs++; x->im = g; x->chash = h; x->fgen = flush_gen_now(); x->stamp = nvn_dirty_now();
+    if (g->bc_stride == t->d.stride && g->bc_flags == t->d.flags && g->bc_block_h == t->d.pkg_block_h &&
+        g->bc_pool && g->bc_pool == vk_wb_pool_identity(t->pool, t->mem, t->L.size) &&
+        (h = tex_content_hash(t->mem, (size_t)t->L.size)) == g->share_hash) {
+        bcpark_unlink(g); nvn_hm_del(&g_by_storage, &k);
+        g->shared = 0; bcpark_note(1); g_park_hits++; g_park_hit_bytes += t->L.size;
+        x->im = g; x->chash = h; x->fgen = flush_gen_now(); x->stamp = nvn_dirty_now();
         x->cframe = &g_frame_pub ? __atomic_load_n(&g_frame_pub, __ATOMIC_RELAXED) : vk_submit_serial();
         g_stat_shared_hits++; g_bcshare_hits++; g_bcshare_bytes += t->L.size;
         return 1;
@@ -1382,18 +1457,15 @@ static int bc_share_lookup(vk_tex *x, const tex_t *t) {
     g_bcshare_miss++;
     return 0;
 }
-/* g_tex_mu held, after x's own image was made and uploaded: offer it for later texture objects of this storage. An
-   idle image (no holder) with stale content under the key is retired here, as the sweep would; a held one keeps the
-   key and this image stays private. */
-static void bc_share_register(vk_tex *x, const tex_t *t) {
-    stor_key k; if (!bcshare_on() || !x->im || x->im->shared || !x->im->share_hash || !bc_share_key(t, &k)) return;
-    vk_img *old = nvn_hm_get(&g_by_storage, &k);
-    if (old) {
-        if (old->refs || old->wbrefs) return;
-        if (old->parked) { bcpark_unlink(old); g_park_ev_stale++; }   /* totk-ohos: a parked image of older content */
-        nvn_hm_del(&g_by_storage, &k); retire_img(old); g_stat_swept++;
-    }
-    x->im->shared = 1; x->im->refs = 1; x->im->k = k; nvn_hm_put(&g_by_storage, &k, x->im); g_bcshare_reg++;
+/* Keep active textures private. Register a reusable image at drop time only. */
+static void bc_share_prepare(vk_tex *x, const tex_t *t) {
+    stor_key k;
+    if (!bckeep_mb() || !x->im || x->im->shared || !x->im->share_hash || !bc_share_key(t, &k)) return;
+    uint64_t pool = vk_wb_pool_identity(t->pool, t->mem, t->L.size);
+    if (!pool) return;
+    x->im->bc_pool = pool; x->im->bc_stride = t->d.stride;
+    x->im->bc_flags = t->d.flags; x->im->bc_block_h = t->d.pkg_block_h;
+    x->im->k = k; g_bcshare_reg++;
 }
 static void churn_report(uint64_t frame) {
     pthread_mutex_lock(&g_tex_mu);
@@ -1405,16 +1477,16 @@ static void churn_report(uint64_t frame) {
          (unsigned long long)g_churn_again, g_churn_again_bytes / 1048576.0, o ? ex : " no examples");
     char pr[64]; long pmb = bckeep_pressure_mb();   /* totk-ohos TOTK_OHOS_BC_SHARE_KEEP_MB counters (bcpark_put) */
     if (pmb) snprintf(pr, sizeof pr, "above %ld MiB", pmb); else snprintf(pr, sizeof pr, "while the idle sweep is under pressure");
-    LOGV("frame %llu, BC texture objects sharing an identical image: %llu (%.1f MiB not uploaded), %llu with changed content uploaded anew, %llu images offered (TOTK_OHOS_BC_SHARE); "
-         "parked (TOTK_OHOS_BC_SHARE_KEEP_MB=%ld): %llu of those hits (%.1f MiB not uploaded), %llu parked, now %llu images / %.1f MiB of image memory, evicted %llu by size / %llu by pressure / %llu stale, %llu not parked (pressure or size); "
+    LOGV("frame %llu, BC/ASTC texture objects reusing an idle image: %llu (%.1f MiB not uploaded), %llu with changed content or layout uploaded anew, %llu images offered (TOTK_OHOS_BC_SHARE); "
+         "parked (TOTK_OHOS_BC_SHARE_KEEP_MB=%ld): %llu of those hits (%.1f MiB not uploaded), %llu parked, now %llu images / %.1f MiB of image memory, evicted %llu by size / %llu by pressure / %llu stale, %llu not parked (pressure or size), %llu expired; "
          "Vulkan memory %llu MiB, parked images go %s%s",
          (unsigned long long)frame, (unsigned long long)g_bcshare_hits, g_bcshare_bytes / 1048576.0, (unsigned long long)g_bcshare_miss, (unsigned long long)g_bcshare_reg,
          bckeep_mb(), (unsigned long long)g_park_hits, g_park_hit_bytes / 1048576.0, (unsigned long long)g_park_put, (unsigned long long)g_park_n, g_park_bytes / 1048576.0,
-         (unsigned long long)g_park_ev_size, (unsigned long long)g_park_ev_press, (unsigned long long)g_park_ev_stale, (unsigned long long)g_park_refused,
+         (unsigned long long)g_park_ev_size, (unsigned long long)g_park_ev_press, (unsigned long long)g_park_ev_stale, (unsigned long long)g_park_refused, (unsigned long long)g_park_ev_idle,
          (unsigned long long)(g_park_vk_bytes >> 20), pr, g_park_pressed ? " (under pressure now)" : "");
     g_churn_n = g_churn_bc = g_churn_bytes = g_churn_again = g_churn_again_bytes = 0; g_churn_nex = 0;
     g_bcshare_hits = g_bcshare_bytes = g_bcshare_miss = g_bcshare_reg = 0;
-    g_park_hits = g_park_hit_bytes = g_park_put = g_park_ev_size = g_park_ev_press = g_park_ev_stale = g_park_refused = 0;
+    g_park_hits = g_park_hit_bytes = g_park_put = g_park_ev_size = g_park_ev_press = g_park_ev_stale = g_park_ev_idle = g_park_refused = 0;
     pthread_mutex_unlock(&g_tex_mu);
 }
 #endif
@@ -1503,7 +1575,7 @@ static vk_tex *tex_get_inner(const tex_t *t) {
         if (x->im && x->mirrored) { upload(x); g_stat_uploads++;
 #ifdef TOTK_OHOS
             churn_note(t);
-            bc_share_register(x, t);
+            bc_share_prepare(x, t);
 #endif
         }
     }
@@ -1534,6 +1606,9 @@ void vk_tex_pool_gone(uintptr_t lo, uintptr_t hi) {   /* nvn_vk.c: a pool was fi
     for (uint32_t i = 0; i < g_by_serial.cap; i++) {
         vk_tex *x = g_by_serial.vals ? g_by_serial.vals[i] : NULL;
         if (!x || (uintptr_t)x->t.mem >= hi || (uintptr_t)x->t.mem + x->t.L.size <= lo) continue;
+#ifdef TOTK_OHOS
+        if (x->im) x->im->bc_pool = 0;
+#endif
         tex_stamp_bump(&x->identity); x->csub = 0; x->stamp = 0; atomic_store_explicit(&x->memo_sub, 0, memory_order_relaxed);
     }
     for (uint32_t i = 0; i < g_by_storage.cap; i++) {

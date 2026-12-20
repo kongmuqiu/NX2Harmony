@@ -6,6 +6,13 @@
 
 ## 尚未发布
 
+## 0.5.3 · 2026-12-20 · 王国之泪贴图复用与工具版本显示
+
+- 《王国之泪》1.4.3 复用已经释放的 BC 和 ASTC 8×6 图像，减少打开地图、相机和返回场景时的重复上传。复用前检查内存池、排布和内容，显存紧张时回收。
+- 大型 BC4 和 BC5 贴图未命中时可并行解码。运行中变化的 5120×5120 单通道贴图不再挤占本地缓存。旧缓存接近写满时，可额外使用最多 4 MiB 保存重复使用的小贴图。
+- 工具版本显示在桌面窗口左上角，也可运行 `nx2h --version` 查看。安装说明改为从 Releases 的 Latest 下载完整包。
+- 如从 0.5.2 升级，只需重新构建并覆盖安装《王国之泪》即可使用手机端改进。其他五款游戏的支持版本不变。
+
 ## 0.5.2 · 2026-12-20 · 王国之泪相机识别
 
 - 修复 1.4.3 相机能拍照却看不到目标框和名称的问题（#7）。仅在游戏读取对应的 4×4 识别纹理时写回。若 CPU 已经改写数据或内存池失效，就丢弃旧结果。
@@ -118,6 +125,13 @@
 Versions are major.minor.patch. Each names the game versions it can build (see `games.tsv`).
 
 ### Unreleased
+
+### 0.5.3 · 2026-12-20 · Texture reuse in Tears of the Kingdom and tool version display
+
+- Reuse idle BC and ASTC 8×6 images in Tears of the Kingdom 1.4.3. Pool, layout and content checks guard each reuse. Idle images are released under memory pressure.
+- Decode large BC4 and BC5 misses in parallel. Keep the changing 5120×5120 atlas out of the persistent cache. A nearly full installation can store small recurring slices in a separate file of up to 4 MiB.
+- Check the tool version in the top left of the app or run `nx2h --version`. Setup instructions now point to Latest in Releases.
+- When upgrading from 0.5.2, rebuild Tears of the Kingdom and install it over the existing app to apply the phone-side changes. Support for the other five games is unchanged.
 
 ### 0.5.2 · 2026-12-20 · Tears of the Kingdom camera recognition
 

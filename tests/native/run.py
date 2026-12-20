@@ -14,6 +14,7 @@ for t in [
     "test_sw5_prewarm.py",
     "test_oot_labels.py",
     "test_totk_feedback.py",
+    "test_totk_reuse.py",
     "test_mkw_snorm.py",
     "test_pc_bc.py",
     "test_learned.py",

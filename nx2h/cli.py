@@ -22,7 +22,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import agc, config, doctor, scan, signing
+from . import __version__, agc, config, doctor, scan, signing
 from .device import Hdc, parse_size
 from .events import Events
 from .pick import pick_folder
@@ -313,6 +313,7 @@ def cmd_shaders(a) -> int:
 def main() -> int:
     utf8_output()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"NX2Harmony {__version__}", help="显示当前工具版本并退出")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("setup", help="检查环境（--fix 自动安装能装的）")
     s.add_argument("--fix", action="store_true")

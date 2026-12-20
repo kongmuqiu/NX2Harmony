@@ -43,6 +43,12 @@ python nx2h.py textures --game za --sample 16
 
 The bridge is built with `--locked --offline` in temporary storage. Rust is optional for a regular game build.
 
+## On-device texture reuse in Tears of the Kingdom
+
+Starting in 0.5.3, a texture can take over an idle BC or ASTC 8×6 image when the pool, layout, format and contents match. Images in use, modified by the GPU or awaiting write-back are excluded. The default 32 MiB limit can grow temporarily to 64 MiB during repeated reuse and eviction. Idle images expire. Memory pressure clears the idle list.
+
+The renderer still checks PC-prepared packs first. It can decode large BC4 and BC5 misses in parallel over whole block rows. It skips persistent writes for the changing 5120×5120 BC4 atlas. If less than 4 MiB remains in the original 96 MiB cache, a separate file can hold up to 4 MiB of small slices of at most 256 KiB each. Both files stay in private app storage. No manual cleanup or upload is needed.
+
 ## Shader review
 
 The desktop review page and `nx2h shaders` use directory metadata. They never read or upload the contents of shader requests. A candidate is a name absent from the selected revision's extension list and local loose pairs. A packed seed might already cover it. When no extension list exists the tool reports counts only. Timestamps help triage new candidates but do not prove missing coverage.

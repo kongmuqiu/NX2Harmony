@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog, QFrame, QHB
                                QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
                                QVBoxLayout, QWidget)
 
-from . import config, core, doctor, signing
+from . import __version__, config, core, doctor, signing
 from .device import PHONE_HELP
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -596,7 +596,7 @@ class MainWindow(QMainWindow):
         bv = QVBoxLayout()
         bv.setSpacing(0)
         bv.addWidget(label("NX2Harmony", "brand"))
-        bv.addWidget(label("by nxnative-harmonyos", "brandSub"))
+        bv.addWidget(label(f"v{__version__} · by nxnative-harmonyos", "brandSub"))
         th.addLayout(bv)
         self.navs = {}
         nh = QHBoxLayout()

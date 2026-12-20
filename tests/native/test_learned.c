@@ -35,6 +35,34 @@ int main(int argc,char **argv){
     pthread_once(&nxbc_once,nxbc_init);
     /* Empty, authorized fixture stands in for the separate main index. */
     nxbc.fd=0;
+#ifdef NXBC_SMALL_STORE
+    if (!strncmp(argv[1],"small-",6)) {
+        pthread_once(&nxbc_local_once,nxbc_local_init);
+        assert(nxbc_local.count>=4);
+        /* Entries in the primary file must survive the transition to another write fd. */
+        for (unsigned i=0;i<4;i++) {
+            src[3]=i;
+            assert(nxbc_lookup(0x49,-1,0,src,16,8,8,dst,64));
+            for (int j=0;j<64;j++) assert(dst[j]==33+i);
+        }
+        if (!strcmp(argv[1],"small-unknown")) {
+            assert(!nxbc_local.primary_count);
+            return 0;
+        }
+        assert(nxbc_local.primary_count==4 && nxbc_local.fd!=nxbc_local.primary_fd);
+        assert(!nxbc_local_scratch(0x49,NXBC_SMALL_ITEM+1));
+        src[3]=9;
+        if (!strcmp(argv[1],"small-add")) {
+            queue((void *)(uintptr_t)9);
+            drain_all();
+            assert(nxbc_written==1 && nxbc_local.count==5);
+        }
+        assert(nxbc_lookup(0x49,-1,0,src,16,8,8,dst,64));
+        for (int j=0;j<64;j++) assert(dst[j]==42);
+        if (!strcmp(argv[1],"small-tail")) assert(!nxbc_local_scratch(0x49,64));
+        return 0;
+    }
+#endif
     if(!strcmp(argv[1],"write")){
         assert(!nxbc_lookup(0x49,-1,0,src,16,8,8,dst,64));
         assert(!nxbc_local_scratch(0x42,64));

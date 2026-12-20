@@ -70,7 +70,7 @@
 - **nxnative**（从源码运行、构建时之笛、马力欧赛车世界、星之卡比或战国无双 5 时）：把 [nxnative](https://github.com/seedds/nxnative) 克隆到 `backends\nxnative` 或本仓库旁边，检出 `backends/SOURCES.tsv` 记的提交；也可以在 `nx2h.local.json` 里写成 `"nxnative"`。游戏后端本身，NativeGames-harmonyos（王国之泪）、LZA（Z-A）、OOT（时之笛）、MKW（马力欧赛车世界）、KSA（星之卡比）、SW5（战国无双 5），就在仓库的 `backends\` 里；完整包把它们连同 nxnative 和 totk-android 都放在自己的 `backends\` 里。缺后端时，对应的游戏能识别，但不能构建。
 
 打开软件：
-- **打包版：** NX2Harmony 文件夹里的 `NX2Harmony.exe`：本仓库 Releases 页面上的完整包（`NX2Harmony-0.3.0-windows-x64-full.zip`，解压到任意位置），或打包后的 `dist\NX2Harmony`。整个文件夹是便携的，拷到哪里，设置都在 `data\` 里跟着走。旁边的 `nx2h.exe` 是命令行版。
+- 从本仓库的 **Releases → Latest → Assets** 下载文件名以 `-windows-x64-full.zip` 结尾的完整包。解压到新目录，打开 `NX2Harmony` 文件夹后运行 `NX2Harmony.exe`。如果自行打包，运行 `dist\NX2Harmony` 下的同名文件。整个文件夹可以移动，设置保存在 `data\` 里，旁边的 `nx2h.exe` 是命令行版。
 - **从源码：** 装好 Python 3.9 或更新版本后，双击 `NX2Harmony.cmd`。第一次打开时会装 `requirements.txt` 里的 PySide6 和 cryptography（约 80 MB）。
 - **自己打包：** 在装了 `packaging/requirements-build.txt` 里那些包（PyInstaller、PySide6-Essentials、Pillow、cryptography）的 Python 里运行 `python packaging/build.py`。结果在 `dist\NX2Harmony`，里面的 `data\` 重新打包时会保留。给一台全新电脑用的完整包：`python packaging/full_bundle.py --out <文件夹> [--zip]`（见 [how-it-works.zh-CN.md](how-it-works.zh-CN.md#完整包)）。
 
