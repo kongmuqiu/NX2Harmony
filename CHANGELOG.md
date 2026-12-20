@@ -19,6 +19,7 @@
 - 宝可梦 Z-A 和王国之泪按着色器布局缓存描述符更新模板，按实际数据间距处理数组。宝可梦 Z-A 回收内存池时优先直接恢复数据，失败后按原流程完整复制。
 - 可用的网格图形管线可以在下次启动时从本机已验证的来源重新建立。网格后端可预热符合条件的任务与网格计算模块，完整绘制模式会在使用它们时等待。首次遇到新状态仍可能出现长帧。
 - 战国无双 5 默认由提交线程录制绘制命令。启用本机预热时，启动阶段会重新创建小型管线列表中的对象，首次使用时等待未完成的编译，修复骑乘时披风拉伸的问题。贴图转换继续并行。
+- 时之笛上传小型单通道文字贴图时，在确认没有待完成的 GPU 写入后保留本次提交的副本，降低快速翻页时读到下一页内容的风险。
 - 修正大内存场景下的诊断计数，较长的编译时间以秒显示。时之笛默认关闭每 3,000 帧一次的进程内存映射明细扫描，保留常规内存报告。
 
 ## 0.4.0 · 2026-12-20 · 运行时、缓存和桌面工具
@@ -116,6 +117,7 @@ The same six revisions and compatibility statuses as 0.4.0. Rebuild the apps on 
 - Cache layout-specific descriptor updates for Z-A and Tears of the Kingdom, respecting the element stride in arrays. Z-A can restore pool contents directly with a full copy fallback.
 - Restore eligible mesh graphics pipelines from verified local sources. Prewarm supported task and mesh compute modules, with first-use waits in complete mode. Newly visited scenes can still stutter.
 - Samurai Warriors 5 now records draws on the submission thread by default. Local warmup recreates small sets of graphics pipelines at startup and waits for unfinished builds on first use. These changes address stretched cape geometry on horseback. Texture conversion stays parallel.
+- Ocarina of Time keeps a submission-local copy of small CPU-written R8 labels after checking for pending GPU writes. This keeps a page change from replacing the bytes of a queued upload.
 - Use native-width memory diagnostics. Show long compile times in seconds. Ocarina of Time keeps normal memory reports and makes the per-mapping memory walk opt-in to prevent a periodic stall.
 
 ### 0.4.0 · 2026-12-20 · Runtime, local caches and desktop tools

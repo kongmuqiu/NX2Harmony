@@ -12,6 +12,7 @@ for t in [
     "test_settings_input.py",
     "test_sw5_lifetime.py",
     "test_sw5_prewarm.py",
+    "test_oot_labels.py",
     "test_pc_bc.py",
     "test_learned.py",
     "test_pool_reuse.py",

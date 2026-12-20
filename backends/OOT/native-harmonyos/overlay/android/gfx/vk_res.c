@@ -1265,13 +1265,47 @@ void vk_res_pageout_report(void) {
          (unsigned long long)(b >> 20), (unsigned long long)atomic_load(&g_po_ranges), (unsigned long long)atomic_load(&g_po_errors), (unsigned long long)atomic_load(&g_po_dropped),
          (unsigned long long)atomic_load(&g_po_skipped_audits), (unsigned long long)atomic_load(&g_po_rehash), (unsigned long long)atomic_load(&g_po_given_up));
 }
+/* CPU-created single-channel labels. Exclude aliasable pools, GPU targets
+ * and formats with subresources outside this one row range. */
+static int small_pitch_label(const vk_tex *x) {
+    const tex_t *t = &x->t;
+    if (t->d.format != 0x01 || !t->L.size || t->L.size > (64u << 10) ||
+        !x->mirrored || !x->cpu_pool || !x->im || x->im->gpu_written || x->im->shared ||
+        x->im->type != VK_IMAGE_TYPE_2D || x->im->levels != 1 || x->im->layers != 1 ||
+        !t->mem || !nvn_tex_is_linear(&t->d)) return 0;
+    const pool_t *p = t->pool;
+    if (!p || !p->mem || p->host || !(p->flags & NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED) ||
+        (p->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_CPU_CACHED |
+                     NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_VIRTUAL))) return 0;
+    uintptr_t lo = (uintptr_t)t->mem, base = (uintptr_t)p->mem;
+    return lo >= base && t->L.size <= p->size && lo - base <= p->size - t->L.size;
+}
+
+/* The driver may execute the copy after the game has reused its label
+ * storage. Keep the copy and the change detector on the same bytes for
+ * this submission. An in-flight GPU writer must stay in queue order. */
+static int stage_pitch_label(vk_tex *x, size_t stride, size_t rows, VkBuffer *pb, uint64_t *po) {
+    const tex_t *t = &x->t;
+    if (!small_pitch_label(x) || !rows || !stride || stride > (64u << 10) / rows ||
+        stride * rows != t->L.size || nvn_dirty_tracked(t->mem, t->L.size) ||
+        !vk_label_source_idle((uint64_t)(uintptr_t)t->mem, stride * rows)) return 0;
+    VkBuffer buffer; VkDeviceSize offset;
+    void *data = vk_transient(stride * rows, 16, &buffer, &offset);
+    if (!data) return 0;
+    memcpy(data, t->mem, stride * rows);
+    *pb = buffer; *po = offset;
+    x->chash = tex_content_hash(data, stride * rows);
+    x->im->share_hash = x->chash;
+    return 1;
+}
+
 static int tex_content_changed(vk_tex *x) {
     const tex_t *t = &x->t;
     uint64_t fr = &g_frame_pub ? __atomic_load_n(&g_frame_pub, __ATOMIC_RELAXED) : vk_submit_serial();
     int cached = t->pool && (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_CACHED);
     uintptr_t lo = (uintptr_t)t->mem, hi = lo + (uintptr_t)t->L.size; uint64_t now;
     int flushed = flushed_since(lo, hi, x->fgen, &now); x->fgen = now;
-    int audit = x->cframe != fr && (fr + x->serial) % tex_audit_period() == 0;
+    int audit = x->cframe != fr && ((fr + x->serial) % tex_audit_period() == 0 || small_pitch_label(x));
     if (!flushed && !audit && (x->cframe == fr || (!x->cvol && !tex_check_hash_all()))) {
         atomic_fetch_add_explicit(&g_chash_skipped, 1, memory_order_relaxed); return 0;
     }
@@ -1368,6 +1402,9 @@ static void upload_inner(vk_tex *x) {
         if (stride % bpb == 0 && vk_resolve((uint64_t)(uintptr_t)t->mem, stride * rows, &pb, &po) && po % 16 == 0) {
             VkDescriptorBufferInfo frozen;
             if (vk_lag_read((uint64_t)(uintptr_t)t->mem, stride * rows, 16, &frozen, VK_LAG_COPY)) { pb = frozen.buffer; po = frozen.offset; }
+#ifdef TOTK_OHOS
+            else (void)stage_pitch_label(x, stride, rows, &pb, &po);
+#endif
             VK_INFLIGHT(VK_INFLIGHT_COPY, (uint64_t)(uintptr_t)t->mem, stride * rows, pb);   /* the buffer the copy reads: a frozen copy is not noted */
             VkBufferImageCopy c = {.bufferOffset = po, .bufferRowLength = (uint32_t)(stride / bpb * bw), .imageSubresource = {im->aspect, 0, 0, 1}, .imageExtent = {w, h, 1}};
             if (vk_gpuprof_on) vk_gpuprof_scope_begin(cb, "upload");

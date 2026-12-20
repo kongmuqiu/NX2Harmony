@@ -7337,6 +7337,19 @@ static int pt_ub_live(uint64_t a, uint64_t hi) {   /* walker: a logged inline un
         if (g_ub[i].hi > a && (!g_ub[i].fence || g_ub[i].fence > done)) return 1;
     return 0;
 }
+/* Only the regular single-frame walker enters here. Reuse its GPU-write
+ * index as well as the inline uniform log. Both must agree that the CPU
+ * can supply this one-shot copy. */
+int vk_label_source_idle(uint64_t address, size_t size) {
+    if (!address || !size || address + size < address || size > (64u << 10) ||
+        !snap_on() || g_pt_on || vk_lag_capture_on() || vk_fg_enabled()) return 0;
+    if (ub_address(address, size) != address || pt_ub_live(address, address + size)) return 0;
+    pthread_mutex_lock(&g_gw_mu);
+    int pending = gw_pending(address, address + size, atomic_load_explicit(&g_done, memory_order_acquire));
+    pthread_mutex_unlock(&g_gw_mu);
+    return !pending;
+}
+
 int vk_pt_read(uint64_t addr, uint64_t size, VkDeviceSize align, int kind, VkDescriptorBufferInfo *out) {
     if (!size || addr + size < addr) return 0;
     uint64_t hi = addr + size;

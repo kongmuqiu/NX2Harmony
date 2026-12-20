@@ -317,6 +317,7 @@ int vk_ub_rename(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out);   /
 /* Submission-owned immutable readonly bytes for a delayed same-frame replay.
    Includes ordered inline CPU updates, regardless of frame-lag mode. Zero
    rejects an unavailable range or pending GPU-only producer, never guesses it. */
+int vk_label_source_idle(uint64_t address, size_t size);
 int vk_ub_replay_read(uint64_t addr, uint64_t size, VkDeviceSize align, VkDescriptorBufferInfo *out);
 void vk_ub_read(uint64_t addr, void *dst, size_t size);   /* the bytes a uniform binding here reads: memory or snapshot, with logged updates */
 /* Recorder pointer selection: identical bytes to vk_ub_read, plus parent-range authority for outer freeze reuse.
