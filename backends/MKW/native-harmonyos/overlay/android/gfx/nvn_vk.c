@@ -777,7 +777,7 @@ static VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURE
    agree. TOTK_OHOS_PROVOKING_LAST=0: Vulkan's first, as Ocarina of Time. */
 static VkPhysicalDeviceProvokingVertexFeaturesEXT f_pv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
 /* visual track A2 (vk_snorm_out.h vk_spirv_snorm_blend; docs/design/HANDOFF-MKW-2026-12-01.md 5, the SNORM skip): tile image
-   colour reads, queried and enabled only with TOTK_OHOS_MKW_SNORM_BLEND=1 */
+   colour reads, queried only for a supported default or an explicit request */
 static VkPhysicalDeviceShaderTileImageFeaturesEXT f_tile = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT};
 static int g_pv_last;   /* fixed at device creation */
 int vk_provoking_last(void) { return g_pv_last; }   /* vk_draw.c quad_indices: both triangles of a quad end on its 4th vertex */
@@ -1357,12 +1357,15 @@ static void vk_init_once(void) {
     void *chain = NULL;
 #define LINK(s, ext) if (!(ext) || has_ext(ext)) { (s).pNext = chain; chain = &(s); }
 #ifdef TOTK_GAME_MKW
-    /* visual track A2: TOTK_OHOS_MKW_SNORM_BLEND=1 (read once, here; default 0) blends the draws into 8-bit SNORM targets
+    /* visual track A2: TOTK_OHOS_MKW_SNORM_BLEND (read once here) blends the draws into 8-bit SNORM targets
        drawn through UNORM in the snorm8 wrapper shader, which reads the attachment through VK_EXT_shader_tile_image. The
        extension and its feature are queried and enabled only then (f_tile at the chain's end; taken out again below when
        it cannot be used). */
     const char *snb_env = getenv("TOTK_OHOS_MKW_SNORM_BLEND");
-    int snb_want = snb_env && atoi(snb_env) == 1;
+    /* Enable automatic blending only for the tested mobile family with
+     * accelerated coherent colour reads. Preserve both explicit overrides. */
+    int snb_auto = (!snb_env || !*snb_env) && !strncmp(V.props.deviceName, "Maleoon ", 8);
+    int snb_want = snb_auto || (snb_env && atoi(snb_env) == 1);
     if (snb_want) LINK(f_tile, "VK_EXT_shader_tile_image")
     LINK(f_pv, "VK_EXT_provoking_vertex")   /* pv_cgp; last in the chain (but for f_tile), so the f_gpl unlink below is unchanged */
 #endif
@@ -1399,20 +1402,21 @@ static void vk_init_once(void) {
         int ext = has_ext("VK_EXT_shader_tile_image");
         VkPhysicalDeviceShaderTileImagePropertiesEXT tp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_PROPERTIES_EXT};
         if (snb_want && ext) { VkPhysicalDeviceProperties2 tp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &tp}; vkGetPhysicalDeviceProperties2(V.pd, &tp2); }
-        V.snorm_blend = snb_want && ext && f_tile.shaderTileImageColorReadAccess && !V.has_pipeline_library;
+        V.snorm_blend = snb_want && ext && f_tile.shaderTileImageColorReadAccess && !V.has_pipeline_library &&
+                        (!snb_auto || tp.shaderTileImageCoherentReadAccelerated);
         f_tile.shaderTileImageDepthReadAccess = VK_FALSE; f_tile.shaderTileImageStencilReadAccess = VK_FALSE;
         if (snb_want && ext && !V.snorm_blend)   /* queried, not enabled: out of the device's chain */
             for (VkBaseOutStructure *s = (VkBaseOutStructure *)&f2; s; s = s->pNext)
                 if (s->pNext == (VkBaseOutStructure *)&f_tile) { s->pNext = (VkBaseOutStructure *)f_tile.pNext; break; }
         if (!snb_want)
-            LOGV("snorm8 blend: off (TOTK_OHOS_MKW_SNORM_BLEND unset or 0, the default): blended draws into 8-bit SNORM targets drawn through UNORM are skipped ([snorm-blend] lines count them)");
+            LOGV("snorm8 blend: off (unsupported default or disabled): blended draws into 8-bit SNORM targets drawn through UNORM are skipped ([snorm-blend] lines count them)");
         else if (V.snorm_blend)
-            LOGV("snorm8 blend (TOTK_OHOS_MKW_SNORM_BLEND=1): on: blended draws into 8-bit SNORM targets blend in the snorm8 wrapper shader through VK_EXT_shader_tile_image (colour read %d, coherent read accelerated %d)",
-                 f_tile.shaderTileImageColorReadAccess, tp.shaderTileImageCoherentReadAccelerated);
+            LOGV("snorm8 blend (%s): on: blended draws into 8-bit SNORM targets blend in the snorm8 wrapper shader through VK_EXT_shader_tile_image (colour read %d, coherent read accelerated %d)",
+                 snb_auto ? "auto" : "requested", f_tile.shaderTileImageColorReadAccess, tp.shaderTileImageCoherentReadAccelerated);
         else
-            LOGV("【红】snorm8 blend (TOTK_OHOS_MKW_SNORM_BLEND=1): stays off, %s: blended draws into 8-bit SNORM targets are still skipped",
+            LOGV("【红】snorm8 blend: stays off, %s: blended draws into 8-bit SNORM targets are still skipped",
                  !ext ? "the device has no VK_EXT_shader_tile_image" : !f_tile.shaderTileImageColorReadAccess ? "shaderTileImageColorReadAccess is false" :
-                 "not with the graphics pipeline library (TOTK_VK_PIPELINE_LIBRARY=1)");
+                 V.has_pipeline_library ? "graphics pipeline library active" : "coherent tile colour reads not accelerated");
     }
 #endif
     if (!f13.synchronization2 || !f13.dynamicRendering) DIE("the driver lacks synchronization2 or dynamic rendering");

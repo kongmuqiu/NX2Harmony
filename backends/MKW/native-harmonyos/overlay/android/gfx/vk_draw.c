@@ -4529,6 +4529,11 @@ static vk_shader *local_vertex_stage(const char *variant, int automatic, unsigne
 }
 
 static void pso_collect_checked(pipe_ent *e) {
+#ifdef TOTK_GAME_MKW
+    /* The portable record holds the base fragment key, not the process-local
+     * SNORM blend tuple. Never persist a twin as if it were the base shader. */
+    if (e->k.fs && ((vk_shader *)e->k.fs)->snorm_out) return;
+#endif
     if (!g_pso_collect) return;
     pso_record r;
     pipe_ent local;
@@ -8246,8 +8251,8 @@ static int za_ui_side(const p_draw *dw, const p_draw_idx *di, const vk_shader *v
    factors and equations of rgb and alpha, the channel mask and the attachment format of each blended target, so that A2's
    factor set comes from what the game uses), with the target (serial, NVN and Vulkan format, size, level, layer), the blend
    constants, the shaders, primitive, count and instances, whether the blend reads the source alpha, and what A2 did; and a
-   line of its own every 300 frames (snorm_blend_report; the shared stats line keeps its format, scripts parse it).
-   A2 (TOTK_OHOS_MKW_SNORM_BLEND=1, read once in nvn_vk.c, which sets V.snorm_blend only with tile image colour reads): the
+   line of its own every 300 frames (snorm_blend_report). Target skips now have their own counters.
+   A2 (selected by capability or TOTK_OHOS_MKW_SNORM_BLEND=1 in nvn_vk.c, requires tile image colour reads): the
    draw takes the snorm8 twin that blends in the shader (vk_shader_snorm_blend, vk_snorm_out.h); a tuple it cannot do
    (constant or dual-source factors, a source alpha the shader does not store, a multisampled target) keeps the skip. */
 enum { SNB_TUPLES = 8 };
@@ -8255,11 +8260,12 @@ typedef struct { uint32_t m, be; uint8_t f[8][6], ch[8]; int32_t cfmt[8]; } snb_
 static snb_tuple g_snb_t[SNB_TUPLES];
 static uint32_t g_snb_nt;                                  /* tuples seen (recording thread) */
 static _Atomic uint64_t g_snb_count[SNB_TUPLES + 1];       /* draws by tuple; [SNB_TUPLES]: the others */
+static _Atomic uint64_t g_snorm_output_skipped, g_sparse_target_skipped;
 static _Atomic uint64_t g_snb_skipped, g_snb_blended;      /* in all */
 static uint8_t snb_comps(VkFormat f) { return f == VK_FORMAT_R8_UNORM ? 1 : f == VK_FORMAT_R8G8_UNORM ? 2 : f == VK_FORMAT_R8G8B8A8_UNORM ? 4 : 0; }
 /* A2: the twin that blends be's locations in the shader and encodes m's; NULL (and why) when the draw stays skipped */
 static vk_shader *snorm_blend_twin(vk_shader *fs, uint32_t m, uint32_t be, const char **why) {
-    if (!V.snorm_blend) { *why = "skipped (A2 off: TOTK_OHOS_MKW_SNORM_BLEND unset, or no tile image colour reads)"; return NULL; }
+    if (!V.snorm_blend) { *why = "skipped (SNORM blending disabled or unavailable)"; return NULL; }
     if (R.samples != VK_SAMPLE_COUNT_1_BIT) { *why = "skipped (a multisampled target)"; return NULL; }
     if (S.color.logic_op != NVN_LOGIC_OP_COPY) { *why = "skipped (a logic op)"; return NULL; }   /* NVN's state alone: CLEAR is 0, and A2's
                                        devices have no logicOp, so the pipeline's own test (V.has_logic_op) would never refuse */
@@ -8456,12 +8462,12 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
             vk_shader *e = snorm_blend_draw(sh, m, be, prim, count, dw ? dw->instances : di->instances, di && di->ind);
             if (!e) {
                 RED(4, "snorm8 output: a blended draw into 8-bit SNORM target(s) %#x drawn through UNORM: skipped (fs %.16s)", m, sh[1]->key);
-                g_stat_skips[4]++; return;
+                return;   /* counted separately by snorm_blend_draw */
             }
             sh[1] = e;
         } else if (m) {
             vk_shader *e = vk_shader_snorm_out(sh[1], m);
-            if (!e) { g_stat_skips[4]++; pd_draw_note("      draw skipped: no snorm8 output variant (fs %.16s)", sh[1]->key); return; }
+            if (!e) { atomic_fetch_add_explicit(&g_snorm_output_skipped, 1, memory_order_relaxed); pd_draw_note("      draw skipped: no snorm8 output variant (fs %.16s)", sh[1]->key); return; }
             sh[1] = e;
         }
     }
@@ -8487,7 +8493,7 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
             skip_it[i] = vk_sparse_img_covers_unbound(sp, R.clayer[i], layers, R.clevel[i], r.offset, r.extent) && vk_sparse_rt_unbound_mode() == 1;
             skip |= skip_it[i];
         }
-        if (skip) { g_stat_skips[4]++; pd_draw_note("      draw skipped: it reaches places of a native sparse target with no page (TOTK_OHOS_SPARSE_RT_UNBOUND=skip)"); return; }
+        if (skip) { atomic_fetch_add_explicit(&g_sparse_target_skipped, 1, memory_order_relaxed); pd_draw_note("      draw skipped: it reaches places of a native sparse target with no page (TOTK_OHOS_SPARSE_RT_UNBOUND=skip)"); return; }
     }
 #endif
 #if defined(TOTK_OHOS) && defined(GAME_NS2_EPD)
@@ -14713,6 +14719,12 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
         }
         if (R7.mode) vk_r7_report(n);   /* P8 R7: [rec-r7], with or without the profile */
         vk_tex_r3_report(n);   /* P8 R3 (vk_res.c): [tex-r3] while it is on, [tex-m1] with TOTK_VK_TEX_MEMO_M1 and the profile */
+        /* Keep the shared program-miss counter independent of render-target
+         * compatibility. Always report actual skipped draws as well. */
+        LOGV("[target-skips] frame %llu: snorm blend %llu, snorm output %llu, sparse unbound %llu",
+             (unsigned long long)n, (unsigned long long)atomic_load_explicit(&g_snb_skipped, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_snorm_output_skipped, memory_order_relaxed),
+             (unsigned long long)atomic_load_explicit(&g_sparse_target_skipped, memory_order_relaxed));
         snorm_blend_report(n);   /* visual track A1: [snorm-blend], a line of its own (the shared stats line below keeps its format) */
         vk_cs_barrier_report(n);   /* TOTK_OHOS_CS_BARRIER: [cs-barrier] while it is set */
         pa_report(n);   /* TOTK_OHOS_MKW_PROBE_ATLAS: [probe-atlas] while it is on */
