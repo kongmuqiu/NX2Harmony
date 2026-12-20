@@ -21,6 +21,7 @@
 - 战国无双 5 默认由提交线程录制绘制命令。启用本机预热时，启动阶段会重新创建小型管线列表中的对象。首次使用时等待未完成的编译，避免跳过绘制。贴图转换继续并行。部分战斗中仍可能出现披风拉伸。
 - 时之笛上传小型单通道文字贴图时，在确认没有待完成的 GPU 写入后保留本次提交的副本，降低快速翻页时读到下一页内容的风险。
 - 马力欧赛车世界在支持加速一致颜色读取的 Maleoon 设备上，自动为可处理的单采样 SNORM8 目标启用着色器混合。绘制因目标格式或未映射区域被跳过时，单独记录原因。
+- 六个后端的原生增量构建按 Clang 列出的输入内容、编译参数和目标文件内容校验缓存。恢复旧时间戳的源码或头文件后会正确重编译，编译失败也不会复用旧标记。第一次使用新版构建脚本会重编译旧缓存。
 - 修正大内存场景下的诊断计数，较长的编译时间以秒显示。时之笛默认关闭每 3,000 帧一次的进程内存映射明细扫描，保留常规内存报告。
 
 ## 0.4.0 · 2026-12-20 · 运行时、缓存和桌面工具
@@ -120,6 +121,7 @@ The same six revisions and compatibility statuses as 0.4.0. Rebuild the apps on 
 - Samurai Warriors 5 now records draws on the submission thread by default. Local warmup recreates small sets of graphics pipelines at startup and waits for unfinished builds on first use. Texture conversion stays parallel. Stretched cape geometry can still occur in some battles.
 - Ocarina of Time keeps a submission-local copy of small CPU-written R8 labels after checking for pending GPU writes. This keeps a page change from replacing the bytes of a queued upload.
 - Mario Kart World automatically blends supported single-sample SNORM8 targets in the shader on Maleoon devices with accelerated coherent colour reads. Render-target and sparse mapping skips are reported separately from missing programs.
+- All six native builds check the contents of compiler dependencies, compile arguments and object files before reuse. Restoring older sources or headers now invalidates stale objects. A failed compile clears the old stamp. The first build refreshes caches from earlier versions.
 - Use native-width memory diagnostics. Show long compile times in seconds. Ocarina of Time keeps normal memory reports and makes the per-mapping memory walk opt-in to prevent a periodic stall.
 
 ### 0.4.0 · 2026-12-20 · Runtime, local caches and desktop tools

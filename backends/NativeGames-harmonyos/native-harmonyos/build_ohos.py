@@ -3,12 +3,13 @@
 #   1. stage: the reference sources (runtime/, third_party/d2r_gfx/, android/gfx/, android/compat/) are copied to
 #      <out>/src/games/totk, then native-harmonyos/overlay/ on top: the HarmonyOS changes are whole files there, so
 #      `git diff --no-index <reference file> <overlay file>` shows each one. Unchanged files keep their time stamps.
-#   2. compile: incremental (clang -MD dependency files plus a flags stamp), as many jobs as the machine has free now
+#   2. compile: incremental (clang -MD inputs, compile flags and object contents), as many jobs as the machine has free now
 #      (loadsched.py), below normal priority.
 #   3. link: libtotk_ohos.so (runtime + NVN layer + backend + the HarmonyOS frontend, native-harmonyos/ohos/) and, with
 #      --guest <embed folder> (gen_embed_ohos.py), libtotk_guest.so with the rewritten modules at their module offsets.
 # usage: python build_ohos.py [--gpu null|vk] [--guest <embed dir>] [--only substring] [--no-link]
 import argparse, hashlib, json, os, re, shutil, subprocess, sys, time, concurrent.futures as cf
+import functools
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -154,34 +155,63 @@ def obj_for(src):
     return OBJ / (rel.replace("/", "_") + ".o")
 
 
+# One invocation builds one immutable staged tree. Reuse header reads across
+# jobs in that invocation only. A restored overlay can keep an old timestamp
+# even when its contents changed, so mtimes cannot prove that an object fits.
+@functools.lru_cache(maxsize=None)
+def dependency_hash(name):
+    digest = hashlib.sha256()
+    with open(name, "rb") as f:
+        for block in iter(lambda: f.read(256 * 1024), b""):
+            digest.update(block)
+    return digest.digest()
+
+
+def build_signature(src, out, flags_hash):
+    """Bind a successful job to its flags, actual inputs and output."""
+    try:
+        text = out.with_suffix(".d").read_text(encoding="utf-8").replace("\\\n", " ")
+        head = re.match(r"^.*?\.o:\s+", text, re.S)
+        if not head or not text[head.end():].strip() or not out.stat().st_size:
+            return None
+        inputs = {os.path.normcase(os.path.abspath(src))}
+        for name in re.split(r"(?<!\\)\s+", text[head.end():].strip()):
+            name = name.replace("\\ ", " ").replace("\\#", "#").replace("$$", "$")
+            inputs.add(os.path.normcase(os.path.abspath(name)))
+        state = hashlib.sha256(b"native-inputs-v2\0" + flags_hash.encode("ascii"))
+        for name in sorted(inputs):
+            state.update(os.fsencode(name) + b"\0")
+            state.update(dependency_hash(name))
+        # Objects can be replaced independently of their dependency files.
+        # They are rebuilt during this run, so never memoize their contents.
+        state.update(hashlib.sha256(out.read_bytes()).digest())
+        return state.hexdigest()
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
 def up_to_date(src, out, stamp, flags_hash):
-    dep = out.with_suffix(".d")
-    if not (out.exists() and dep.exists() and stamp.exists() and stamp.read_text() == flags_hash):
+    try:
+        previous = stamp.read_text(encoding="ascii")
+    except (OSError, UnicodeError):
         return False
-    t = out.stat().st_mtime
-    text = dep.read_text(errors="replace").replace("\\\n", " ")
-    head = re.match(r"^.*?\.o:\s", text, re.S)   # "<obj>.o: " (a Windows path has its own drive colon)
-    if not head:
-        return False
-    deps = re.split(r"(?<!\\) ", text[head.end():])
-    for d in deps:
-        d = d.strip().replace("\\ ", " ")
-        if d and (not os.path.exists(d) or os.path.getmtime(d) > t):
-            return False
-    return True
+    return bool(previous) and previous == build_signature(src, out, flags_hash)
 
 
 def compile_one(job):
     src, flags = job
     out = obj_for(src)
     stamp = out.with_suffix(".flags")
-    fh = hashlib.sha256("\0".join(flags).encode()).hexdigest()
+    compiler = CXX if src.suffix == ".cpp" else CC
+    fh = hashlib.sha256("\0".join([str(compiler), *flags]).encode()).hexdigest()
     if up_to_date(src, out, stamp, fh):
         return src, 0, [], False
+    # A failed or interrupted compiler must not leave a reusable stamp.
+    stamp.write_text("", encoding="ascii")
     cmd = [str(CXX if src.suffix == ".cpp" else CC), *flags, "-MD", "-MF", str(out.with_suffix(".d")), "-c", str(src), "-o", str(out)]
     r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", **loadsched.low_priority())
     if r.returncode == 0:
-        stamp.write_text(fh)
+        stamp.write_text(build_signature(src, out, fh) or "", encoding="ascii")
     errors = [l for l in (r.stdout + r.stderr).splitlines() if " error:" in l or "fatal error" in l]
     return src, r.returncode, errors, True
 
