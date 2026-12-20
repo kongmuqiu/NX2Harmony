@@ -1,4 +1,4 @@
-/* Compute is never skipped for compilation. Only handles cross from this worker
+/* Only handles cross from this worker
  * to replay; shader/module/layout maps stay startup/recording-thread owned. */
 #include "vk_int.h"
 #include "vk_compute_store.h"
@@ -27,6 +27,19 @@ static nvn_hmap pipes = {.klen = COMPUTE_KEY_BYTES};
 static compute_entry *head, *tail;
 static pthread_t thread;
 static int started, running, stopping, stats_on, dirty;
+/* A video network can occupy the compiler for minutes. Only opt in task
+ * and mesh kernels identified by the loaded shader metadata. Policy is
+ * fixed at startup, before the worker is created. */
+static int local_mesh_mode;
+int vk_compute_mesh_mode(const vk_shader *sh) {
+#ifdef TOTK_OHOS
+    if (sh && sh->stage == 5 && (sh->mesh_stage == 6 || sh->mesh_stage == 7) &&
+        sh->spv_bytes > 0 && sh->spv_bytes <= (512u << 10)) return local_mesh_mode;
+#else
+    (void)sh;
+#endif
+    return 0;
+}
 static uint64_t async_skips;   /* HarmonyOS: dispatches skipped while their big pipeline builds in the background */
 /* HarmonyOS: one build must not hold the queue. Maleoon's compiler never came back from Ocarina of Time's NDSR network
    fa3033d05c0a41d6 (363 KB; asked for in 15 runs, built in none), and the pipelines queued behind it (agl's last upscale
@@ -130,7 +143,7 @@ static void *worker(void *extra) {   /* extra: a worker started because the othe
             /* Not ahead of time: a module this big is one of Ocarina of Time's movie enhancement networks (NDVE, 290 KB to
                2.9 MB of SPIR-V), learned in runs that dispatched them; Maleoon compiled one for minutes, and a dispatch that
                needed another pipeline waited behind it (the game stalled entering the 3D scene). Built when dispatched. */
-            if (e->shader->spv_bytes > (256u << 10) && !e->requested) { e->state = CP_IDLE; continue; }
+            if (e->shader->spv_bytes > (256u << 10) && !e->requested && !vk_compute_mesh_mode(e->shader)) { e->state = CP_IDLE; continue; }
 #endif
             e->state = CP_BUILDING;
             if (++busy_workers >= nworkers) all_busy_since = host_now_ns();
@@ -170,6 +183,11 @@ void vk_compute_stop(void) {
 void vk_compute_start(void) { /* Vulkan device ready, before replay */
     if (started) return;
     started = 1;
+#ifdef TOTK_OHOS
+    const char *mode = getenv("TOTK_OHOS_PSO_MODE");
+    local_mesh_mode = mode && !strcmp(mode, "complete") ? 2 : mode && !strcmp(mode, "warm") ? 1 : 0;
+    LOGV("[compute-prewarm] task and mesh mode=%d (up to 512 KiB)", local_mesh_mode);
+#endif
     const char *env = getenv("TOTK_COMPUTE_STATS"); stats_on = env && atoi(env);
     vk_shader_cache_path("state/vk-compute-used.bin", path, sizeof path);
     identity.vendor = V.props.vendorID; identity.device = V.props.deviceID;
@@ -225,7 +243,8 @@ VkPipeline vk_compute_pipeline(vk_shader *cs, VkPipelineLayout *layout) {
            variables, held the recorder in the compiler for minutes as the 3D scene began). A small one is built here. */
         static long sync_kb = -1;
         if (sync_kb < 0) { const char *s = getenv("TOTK_OHOS_COMPUTE_SYNC_KB"); sync_kb = s && *s ? atol(s) : 96; }
-        if (e->shader->spv_bytes > (size_t)sync_kb << 10 && !(e->state == CP_FAILED && e->fails >= 2)) {
+        if (e->shader->spv_bytes > (size_t)sync_kb << 10 && vk_compute_mesh_mode(cs) != 2 &&
+            !(e->state == CP_FAILED && e->fails >= 2)) {
             if (!e->requested) {
                 e->requested = 1;
                 LOGV("compute pipeline %.16s (%zu KB of SPIR-V) builds in the background; its dispatches are skipped until it is ready (TOTK_OHOS_COMPUTE_SYNC_KB=%ld)",

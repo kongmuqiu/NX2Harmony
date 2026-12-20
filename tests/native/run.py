@@ -14,6 +14,10 @@ for t in [
     "test_pc_bc.py",
     "test_learned.py",
     "test_pool_reuse.py",
+    "test_pool_restore.py",
+    "test_mesh_policy.py",
+    "test_overlay_times.py",
+    "test_mesh_persistence.py",
 ]:
     subprocess.run([sys.executable, "-I", "-B", str(here / t)], check=True)
 with tempfile.TemporaryDirectory() as temp:
@@ -99,6 +103,30 @@ with tempfile.TemporaryDirectory() as temp:
             "-I",
             str(directory),
             str(here / "test_pso_plan.c"),
+            "-o",
+            str(p),
+        ],
+        check=True,
+    )
+    subprocess.run([str(p)], check=True)
+
+    stages = backends / "LZA/native-harmonyos/overlay/android/gfx"
+    for name in ["LZA", "NativeGames-harmonyos"]:
+        current = backends / name / "native-harmonyos/overlay/android/gfx"
+        assert (current / "vk_stage_sets.h").read_bytes() == (stages / "vk_stage_sets.h").read_bytes()
+        c = (current / "vk_draw.c").read_text("utf8")
+        assert "nx_stage_update(sh, set, info);" in c and "nx_stage_update(sh, replay_set, info);" in c
+    subprocess.run(
+        [
+            "gcc",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O2",
+            "-I",
+            str(stages),
+            str(here / "test_stage_sets.c"),
             "-o",
             str(p),
         ],

@@ -20,7 +20,7 @@ int main(void){
     const float drawn=moved+(cx-moved)*sx;
     const float half=.5f*204*1280/1920*sx;
     assert(drawn-half>0 && (drawn+half)/1280 <= .5f-.4779f*k);
-    assert(fabsf(s.compact_y+(.18f*720-s.compact_y)*s.compact_scale-.286f*720)<.001f);
+    assert(fabsf(s.compact_y+(.18f*720-s.compact_y)*s.compact_scale-.344f*720)<.001f);
     assert(pane(1,1,1,-.72f,204,108) && za_panel_pivot(&s,sx,anchor)==moved);
     assert(pane(2,1,1,-.72f,24,12));
     float tip=za_panel_pivot(&s,sx,anchor);
@@ -36,7 +36,7 @@ int main(void){
     float adjusted=cp+(.015f*1280-cp)*clipped_scale;
     float radius_clip=178.f*1280/1920*clipped_scale;
     assert(adjusted-radius_clip>0 && adjusted+radius_clip<.11f*1280);
-    assert(fabsf(s.compact_y+(.21f*720-s.compact_y)*s.compact_scale-.286f*720)<.001f);
+    assert(fabsf(s.compact_y+(.21f*720-s.compact_y)*s.compact_scale-.344f*720)<.001f);
     assert(pane(1,8,1,-.97f,356,108));
     assert(pane(2,8,1,-.97f,24,12));
     float arrow=za_panel_pivot(&s,clipped_scale,anchor);
@@ -78,5 +78,42 @@ int main(void){
     assert(pane(0,13,1,x,204,108));
     assert(fabsf(anchor+((x+radius+1)*640-anchor)*k-1280)<0.005f);
     k=1.f;assert(!pane(0,13,1,x,204,108));
-    puts("world panel sequence and interruption tests passed");
+    za_radar_group radar = {0};
+    #define PLATE(f, t) za_radar_layer(&radar, f, t, 0, 0, 1280, 720, -.969f, -.656f, 300, 300, .944f)
+    #define CITY(f, t) za_radar_layer(&radar, f, t, 0, 0, 1280, 720, -4.072f, 1.261f, 10240, 10240, 6.853f)
+    /* The map in the pause screen has the same size as the minimap. */
+    assert(!CITY(45, 1));
+    assert(PLATE(45, 1) && !CITY(46, 1));
+    assert(PLATE(50, 1) && !CITY(50, 2));
+    assert(PLATE(50, 1));
+    assert(!za_radar_layer(&radar,50,1,1,0,1280,720,-4,2,10240,10240,7));
+    assert(PLATE(50, 1) && CITY(50, 1));
+    assert(za_radar_layer(&radar,50,1,0,0,1280,720,-1.274f,-.867f,780,770,1.283f));
+    assert(za_radar_layer(&radar,50,1,0,0,1280,720,-.938f,-.688f,240,240,.889f));
+    assert(fabsf(za_radar_pivot(&radar) - 120.f) < .001f);
+    assert(za_radar_layer(&radar,50,1,0,0,1280,720,-.831f,-.798f,32,32,.893f));
+    assert(za_radar_layer(&radar,50,1,0,0,1280,720,-.847f,-.778f,60,60,.729f));
+    assert(!za_radar_layer(&radar,50,1,0,0,1280,720,-.25f,.25f,240,240,.889f));
+    assert(!CITY(50,1));
+    assert(PLATE(61, 1));
+    assert(!za_radar_layer(&radar,61,1,0,0,1280,720,-1,1,1920,1080,1));
+    assert(!CITY(61, 1));
+    assert(PLATE(62, 1));
+    assert(!za_radar_layer(&radar,62,1,0,0,1280,720,-4,2,NAN,10240,7));
+    assert(!CITY(62, 1));
+    assert(za_radar_layer(&radar,71,2,0,0,1280,720,-.981f,-.760f,212,140,.507f));
+    assert(za_radar_layer(&radar,71,2,0,0,1280,720,-.760f,-.667f,90,140,.507f));
+    assert(za_radar_layer(&radar,71,2,0,0,1280,720,-.922f,-.918f,4,30,.400f));
+    assert(za_radar_layer(&radar,71,2,0,0,1280,720,-.942f,-.892f,48,72,.441f));
+    assert(za_radar_layer(&radar,71,2,0,0,1280,720,-.973f,-.394f,556,164,.524f));
+    assert(za_radar_layer(&radar,71,2,0,0,1280,720,-.970f,-.391f,556,164,.530f));
+    assert(za_radar_layer(&radar,71,2,0,0,1280,720,-.936f,-.424f,492,100,.470f));
+    assert(PLATE(71,2) && CITY(71,2));
+    assert(!za_radar_layer(&radar,72,2,0,0,1280,720,-.973f,-.394f,556,164,.524f));
+    assert(!za_radar_layer(&radar,72,2,0,0,1280,720,-.25f,.25f,212,140,.507f));
+    assert(za_radar_layer(&radar,73,3,90,10,1920,1080,-.969f,-.656f,300,300,.944f));
+    assert(fabsf(za_radar_pivot(&radar) - 270.f)<.001f);
+    #undef CITY
+    #undef PLATE
+    puts("world panels, radar groups and interruption checks passed");
 }

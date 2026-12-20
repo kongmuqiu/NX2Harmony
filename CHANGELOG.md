@@ -15,6 +15,11 @@
 - 设置页区分保存即用和重启后生效的选项，保留启动页的预设。隐藏无效的场景分辨率和插帧选项，修正马力欧赛车世界浮窗误报辅助画面尺寸的问题。
 - 本机预热为新场景和反复构建的管线预留位置。马力欧赛车世界的本机预热上限增至 4096 条，已有缓存的完成标记仍按原始索引核对。
 
+- 宝可梦 Z-A 全面屏下的小地图底图、外圈、箭头、标记和区名使用相同的左侧位置基准。调整虚拟按键避让小地图和赛车圈数，切换设置分类时回到顶部。
+- 宝可梦 Z-A 和王国之泪按着色器布局缓存描述符更新模板，按实际数据间距处理数组。宝可梦 Z-A 回收内存池时优先直接恢复数据，失败后按原流程完整复制。
+- 可用的网格图形管线可以在下次启动时从本机已验证的来源重新建立。网格后端可预热符合条件的任务与网格计算模块，完整绘制模式会在使用它们时等待。首次遇到新状态仍可能出现长帧。
+- 修正大内存场景下的诊断计数，较长的编译时间以秒显示。
+
 ## 0.4.0 · 2026-12-20 · 运行时、缓存和桌面工具
 
 沿用 0.3.0 的六款游戏和版本，状态见 `games.tsv`。
@@ -105,6 +110,11 @@ The same six revisions and compatibility statuses as 0.4.0. Rebuild the apps on 
 - Preview a complete, cropped or stretched picture and cancel to restore the previous fit. Touch controls account for cutouts and the navigation gesture area.
 - See which choices require a restart, apply presets during play and hide unsupported options. Mario Kart World's overlay now reports the main scene size instead of an auxiliary target.
 - Reserve space in local warmup queues for newly visited scenes and repeatedly compiled states. Mario Kart World's local limit is now 4096. Completion checks still use the original cache slots.
+
+- Keep the Z-A minimap, ring, pointer, markers and district name together on the left in wide mode. Move touch controls away from the radar and lap counter. Opening another settings category returns to the top.
+- Cache layout-specific descriptor updates for Z-A and Tears of the Kingdom, respecting the element stride in arrays. Z-A can restore pool contents directly with a full copy fallback.
+- Restore eligible mesh graphics pipelines from verified local sources. Prewarm supported task and mesh compute modules, with first-use waits in complete mode. Newly visited scenes can still stutter.
+- Use native-width memory diagnostics. Show long compile times in seconds.
 
 ### 0.4.0 · 2026-12-20 · Runtime, local caches and desktop tools
 

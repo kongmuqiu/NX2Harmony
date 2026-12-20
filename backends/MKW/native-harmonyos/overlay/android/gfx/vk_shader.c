@@ -1307,6 +1307,7 @@ vk_shader *vk_shader_mesh_vs(vk_shader *mesh) {
         mesh->mesh_vs = shader_load(name, 0);
         if (mesh->mesh_vs && mesh->mesh_vs->stage != 0) mesh->mesh_vs = NULL;
         if (!mesh->mesh_vs) mesh->mesh_vs_missing = 1;
+        else if (!mesh->mesh_vs->mesh_source) mesh->mesh_vs->mesh_source = mesh;
     }
     return mesh->mesh_vs;
 }
@@ -1583,7 +1584,12 @@ void vk_prog_prepare(const prog_t *p) {
             variant_list *vl = variants_of(pr->key[st]);
             for (int i = 0; i < vl->n; i++) {
                 vk_shader *k = vk_shader_seed(vl->v[i].name, 5, 0);
-                if (k && k->mesh_stage) { VkPipelineLayout layout; (void)vk_compute_pipeline(k, &layout); }
+                if (k && k->mesh_stage) {
+                    /* The bind may enumerate alternatives. Queue them without
+                     * blocking or recording a dispatch that never happened. */
+                    if (vk_compute_mesh_mode(k)) vk_compute_prepare(k);
+                    else { VkPipelineLayout layout; (void)vk_compute_pipeline(k, &layout); }
+                }
             }
         }
     }

@@ -45,7 +45,33 @@ t0 = time.time()
 
 
 # ---- 1. stage ----
+def display_compile_times(source: bytes) -> bytes:
+    """Keep the panel's cached display key sensitive to both time and unit."""
+    fields = (
+        (b"key.compile.ms = decimal_key(p->compile_cost_ns / 1e6);",
+         b"key.compile.ms = decimal_key(p->compile_cost_ns / 1e6);"
+         b" if (key.compile.ms == -2) { int sec = decimal_key(p->compile_cost_ns / 1e9);"
+         b" key.compile.ms = sec < 0 ? 20000 : 10000 + sec; }"),
+        (b"decimal(a, key.compile.ms);",
+         b"decimal(a, key.compile.ms >= 10000 ? key.compile.ms - 10000 : key.compile.ms);"),
+        (b'"COMPILE %s %sMS", b, a',
+         b'"COMPILE %s %s%s", b, key.compile.ms == 20000 ? "999+" : a, key.compile.ms >= 10000 ? "S" : "MS"'),
+    )
+    for before, after in fields:
+        if source.count(before) != 1:
+            raise ValueError("Review the pinned compile-time display format")
+        source = source.replace(before, after)
+    return source
+
+
 def sync_file(src, dst):
+    if src.name == "vk_overlay.c" and src.parent.name == "gfx":
+        data = display_compile_times(src.read_bytes())
+        if dst.exists() and dst.read_bytes() == data:
+            return 0
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(data)
+        return 1
     if dst.exists() and dst.stat().st_size == src.stat().st_size and dst.read_bytes() == src.read_bytes():
         return 0
     dst.parent.mkdir(parents=True, exist_ok=True)

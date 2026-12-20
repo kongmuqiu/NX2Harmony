@@ -102,7 +102,7 @@ export struct PhoneControls {
           .position({ x: this.areaWidth * 0.35, y: 0 })
       }
       TouchStick({ side: 0, diameter: this.stickSize(), controlEnabled: this.controlEnabled, resetVersion: this.resetVersion })
-        .position({ x: this.x(0.15, this.stickSize()), y: this.y(0.79, this.stickSize()) })
+        .position({ x: this.x(0.15, this.stickSize()), y: this.y(this.standard ? 0.79 : 0.70, this.stickSize()) })
       if (this.dualStick) {
         TouchStick({ side: 1, diameter: this.stickSize(), controlEnabled: this.controlEnabled, resetVersion: this.resetVersion })
           .position({ x: this.x(0.58, this.stickSize()), y: this.y(0.79, this.stickSize()) })

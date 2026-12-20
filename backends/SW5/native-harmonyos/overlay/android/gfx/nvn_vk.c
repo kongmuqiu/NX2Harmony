@@ -10691,7 +10691,9 @@ void vk_mem_report(void) {
     uint64_t r[8]; vk_res_mem(r);
     LOGV("memory image blocks: used/free %.3f/%.3f MiB (empty blocks retained for reuse)",
         r[7] / 1048576.0, (r[0] - r[7]) / 1048576.0);
-#ifdef __GLIBC__
+/* Report native-width counters on OHOS. The 32-bit interface cannot
+     * represent the heap size of a large scene. */
+#if defined(__GLIBC__) || defined(TOTK_OHOS)
     struct mallinfo2 mi = mallinfo2();
 #else
     struct mallinfo mi = mallinfo();

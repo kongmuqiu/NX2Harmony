@@ -1417,8 +1417,54 @@ static int back_pool(pool_ent *e) {
 #endif
     return 1;
 }
+/* Timing is enabled with the frame hitch log only. Add/remove may occur
+ * on different threads. The component timers are CPU time spans and may
+ * overlap. The finalize timer includes the del_range substeps. */
+enum { PC_ADD, PC_DEL, PC_ADD_NS, PC_DEL_NS, PC_WAIT_NS, PC_DIRTY_NS, PC_UNBACK_NS, PC_TEX_NS, PC_BYTES,
+       PC_POOL_LOCK, PC_FIND, PC_VIEWS, PC_RESTORE, PC_RELEASE, PC_REC_LOCK, PC_REC_SUBMIT, PC_REC_UNLOCK,
+       PC_CORE, PC_RETAIN, PC_DISPOSE, PC_DIRECT, PC_COPIED, PC_NR };
+static _Atomic uint64_t pool_cost[PC_NR];
+static uint64_t pool_tick(void) { return g_hitch_on ? host_now_ns() : 0; }
+static void pool_elapsed(unsigned what, uint64_t t) {
+    if (t) atomic_fetch_add_explicit(&pool_cost[what], host_now_ns() - t, memory_order_relaxed);
+}
+void vk_pool_cost_report(uint64_t frame) {
+    if (!g_hitch_on) return;
+    uint64_t v[PC_NR];
+    for (unsigned i=0; i<PC_NR; ++i) v[i]=atomic_exchange_explicit(&pool_cost[i],0,memory_order_relaxed);
+    if (v[PC_ADD_NS]+v[PC_DEL_NS]<2000000 && v[PC_DEL]<32 && v[PC_ADD]<32) return;
+    LOGV("[pool-cost] frame=%llu create=%llu retire=%llu create_ms=%.2f retire_ms=%.2f wait_ms=%.2f dirty_ms=%.2f backing_ms=%.2f texture_ms=%.2f retired_mb=%.2f",
+        (unsigned long long)frame,(unsigned long long)v[PC_ADD],(unsigned long long)v[PC_DEL],
+        v[PC_ADD_NS]/1e6,v[PC_DEL_NS]/1e6,v[PC_WAIT_NS]/1e6,v[PC_DIRTY_NS]/1e6,
+        v[PC_UNBACK_NS]/1e6,v[PC_TEX_NS]/1e6,v[PC_BYTES]/1048576.0);
+    if (v[PC_DEL] >= 15 || v[PC_UNBACK_NS] >= 3000000)
+        LOGV("[pool-detail] frame=%llu rec=%.3f submit=%.3f unlock=%.3f core=%.3f lock=%.3f lookup=%.3f views=%.3f restore=%.3f destroy=%.3f retained=%llu disposed=%llu direct=%llu mapped=%llu",
+             (unsigned long long)frame, v[PC_REC_LOCK]/1e6, v[PC_REC_SUBMIT]/1e6, v[PC_REC_UNLOCK]/1e6,
+             v[PC_CORE]/1e6, v[PC_POOL_LOCK]/1e6, v[PC_FIND]/1e6, v[PC_VIEWS]/1e6, v[PC_RESTORE]/1e6,
+             v[PC_RELEASE]/1e6, (unsigned long long)v[PC_RETAIN], (unsigned long long)v[PC_DISPOSE],
+             (unsigned long long)v[PC_DIRECT], (unsigned long long)v[PC_COPIED]);
+}
+#ifdef TOTK_OHOS
+/* The old native buffer remains mapped and GPU-quiet until the replacement
+ * contains every byte. Copying into a fresh memfd with pwrite avoids the
+ * temporary shared mapping and its userspace page faults. On any failure the
+ * caller rewrites the entire range through the original mapping path. */
+static int pool_write_all(int fd, const void *src, size_t size) {
+    size_t offset = 0;
+    while (offset < size) {
+        size_t n = size - offset;
+        if (n > (16u << 20)) n = 16u << 20;
+        ssize_t wrote = pwrite(fd, (const uint8_t *)src + offset, n, (off_t)offset);
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0 || (size_t)wrote > n) return 0;
+        offset += (size_t)wrote;
+    }
+    return 1;
+}
+#endif
 static void unback_pool(pool_ent *e, int can_park) {
     (void)can_park;
+    uint64_t measure = pool_tick();
     size_t size = e->end - e->base;
 #ifdef TOTK_OHOS
     /* HarmonyOS: mremap onto the native-buffer mapping fails (EINVAL; every other mremap works, native-harmonyos probe).
@@ -1427,18 +1473,34 @@ static void unback_pool(pool_ent *e, int can_park) {
     if (e->fd >= 0 && g_pool_mode == POOLS_OHOS) {
         int mfd = (int)syscall(SYS_memfd_create, "totk-pool", MFD_CLOEXEC);
         if (mfd < 0 || ftruncate(mfd, (off_t)size)) DIE("pool %#llx: memfd: %s", (unsigned long long)e->base, strerror(errno));
-        void *tmp = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
-        if (tmp == MAP_FAILED) DIE("pool %#llx: memfd mapping: %s", (unsigned long long)e->base, strerror(errno));
-        memcpy(tmp, (void *)e->base, size);
+        static int direct = -1; /* g_pool_mu */
+        if (direct < 0) {
+            const char *opt = getenv("TOTK_OHOS_POOL_DIRECT");
+            direct = !opt || strcmp(opt, "0") != 0;
+        }
+        void *tmp = MAP_FAILED;
+        int written = direct && pool_write_all(mfd, (const void *)e->base, size);
+        if (!written) {
+            tmp = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+            if (tmp == MAP_FAILED) DIE("pool %#llx: memfd mapping: %s", (unsigned long long)e->base, strerror(errno));
+            memcpy(tmp, (void *)e->base, size);
+        }
+        if (measure) atomic_fetch_add_explicit(&pool_cost[written ? PC_DIRECT : PC_COPIED], 1, memory_order_relaxed);
         if (mmap((void *)e->base, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, mfd, 0) != (void *)e->base) {
             int err = errno;
             if (munmap((void *)e->base, size) || mmap((void *)e->base, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, mfd, 0) != (void *)e->base)
                 DIE("pool %#llx+%#zx: restoring guest pages over the native buffer: %s (then %s)", (unsigned long long)e->base, size, strerror(err), strerror(errno));
             LOGV("pool %#llx+%#zx: native buffer unmapped first (MAP_FIXED over it: %s)", (unsigned long long)e->base, size, strerror(err));
         }
-        munmap(tmp, size); close(mfd);
+        if (tmp != MAP_FAILED) munmap(tmp, size);
+        close(mfd);
         /* Restoration must succeed before we can recycle this backing. */
-        if (can_park && ohos_park(e, size)) return;
+        pool_elapsed(PC_RESTORE, measure);
+        if (can_park && ohos_park(e, size)) {
+            if (measure) atomic_fetch_add_explicit(&pool_cost[PC_RETAIN], 1, memory_order_relaxed);
+            return;
+        }
+        measure = pool_tick();
         close(e->fd); e->fd = -1;
     }
 #endif
@@ -1454,6 +1516,8 @@ static void unback_pool(pool_ent *e, int can_park) {
 #ifdef TOTK_OHOS
     if (e->nb) { OH_NativeBuffer_Unreference((OH_NativeBuffer *)e->nb); e->nb = NULL; }
 #endif
+    pool_elapsed(PC_RELEASE, measure);
+    if (measure) atomic_fetch_add_explicit(&pool_cost[PC_DISPOSE], 1, memory_order_relaxed);
 }
 static void pool_insert(pool_ent *e) {
     span_changed();
@@ -1461,25 +1525,6 @@ static void pool_insert(pool_ent *e) {
     e->identity = ++g_pool_identity;
     if (g_npool == g_cappool) { g_cappool = g_cappool ? 2 * g_cappool : 64; g_pools = VK_REALLOC(g_pools, (size_t)g_cappool * sizeof *g_pools); }
     g_pools[g_npool++] = e;
-}
-/* Timing is enabled with the frame hitch log only. Add/remove may occur
- * on different threads. The component timers are CPU time spans and may
- * overlap. The finalize timer includes the del_range substeps. */
-enum { PC_ADD, PC_DEL, PC_ADD_NS, PC_DEL_NS, PC_WAIT_NS, PC_DIRTY_NS, PC_UNBACK_NS, PC_TEX_NS, PC_BYTES, PC_NR };
-static _Atomic uint64_t pool_cost[PC_NR];
-static uint64_t pool_tick(void) { return g_hitch_on ? host_now_ns() : 0; }
-static void pool_elapsed(unsigned what, uint64_t t) {
-    if (t) atomic_fetch_add_explicit(&pool_cost[what], host_now_ns() - t, memory_order_relaxed);
-}
-void vk_pool_cost_report(uint64_t frame) {
-    if (!g_hitch_on) return;
-    uint64_t v[PC_NR];
-    for (unsigned i=0; i<PC_NR; ++i) v[i]=atomic_exchange_explicit(&pool_cost[i],0,memory_order_relaxed);
-    if (v[PC_ADD_NS]+v[PC_DEL_NS]<2000000 && v[PC_DEL]<32 && v[PC_ADD]<32) return;
-    LOGV("[pool-cost] frame=%llu create=%llu retire=%llu create_ms=%.2f retire_ms=%.2f wait_ms=%.2f dirty_ms=%.2f backing_ms=%.2f texture_ms=%.2f retired_mb=%.2f",
-        (unsigned long long)frame,(unsigned long long)v[PC_ADD],(unsigned long long)v[PC_DEL],
-        v[PC_ADD_NS]/1e6,v[PC_DEL_NS]/1e6,v[PC_WAIT_NS]/1e6,v[PC_DIRTY_NS]/1e6,
-        v[PC_UNBACK_NS]/1e6,v[PC_TEX_NS]/1e6,v[PC_BYTES]/1048576.0);
 }
 static void add_range(const void *mem, uint64_t size, int virt) {
     uint64_t tc = pool_tick();
@@ -1503,9 +1548,13 @@ static void add_range(const void *mem, uint64_t size, int virt) {
 }
 static int pool_gpu_quiet(void);
 static void del_range(const void *mem, int wait_gpu) {
+    uint64_t lock = pool_tick();
     pthread_mutex_lock(&g_pool_mu);
+    pool_elapsed(PC_POOL_LOCK, lock);
+    uint64_t lookup = pool_tick();
     int idx = -1;
     for (int i = g_npool - 1; i >= 0; i--) if (g_pools[i]->lo == (uintptr_t)mem) { idx = i; break; }
+    pool_elapsed(PC_FIND, lookup);
     if (idx < 0) { pthread_mutex_unlock(&g_pool_mu); return; }
     /* Finalize owns recording and has waited outside the registry; no producer
        can reserve another ticket before destruction. MapVirtual keeps its old path. */
@@ -1516,9 +1565,11 @@ static void del_range(const void *mem, int wait_gpu) {
     }
     if (e->kind == K_OWN) {
         atomic_fetch_add_explicit(&g_owner_gen, 1, memory_order_release);
+        uint64_t views = pool_tick();
         /* Pools inside it and virtual pages mapped from it lose their GPU backing; the CPU still sees the same bytes. */
         for (int i = 0; i < g_npool; i++) if (g_pools[i]->owner == e) { g_pools[i]->kind = K_CPU; g_pools[i]->owner = NULL; }
         for (int i = 0; i < g_nalias; ) { if (g_alias[i].owner == e) g_alias[i] = g_alias[--g_nalias]; else i++; }
+        pool_elapsed(PC_VIEWS, views);
         if (wait_gpu) vk_gpu_idle();
         HK_ADD(idle_pool, 1);
         uint64_t tc = pool_tick();
@@ -3646,11 +3697,17 @@ void mtl_pool_finalize(const void *mem) {
     for (;;) {
         /* Keep one token through retries: no core reacquisition under rec/pool.
            The first contended recording acquisition can itself release the core. */
+        uint64_t access_start = pool_tick();
         if (wait.active) vk_rec_lock(); else vk_rec_lock_texels(&wait);
+        pool_elapsed(PC_REC_LOCK, access_start);
+        uint64_t queued = pool_tick();
         uint64_t ticket = vk_submit_now();
+        pool_elapsed(PC_REC_SUBMIT, queued);
         if (pool_gpu_quiet()) {
             del_range(mem, 0);
+            uint64_t finish = pool_tick();
             vk_rec_unlock();
+            pool_elapsed(PC_REC_UNLOCK, finish);
             break;
         }
         vk_rec_unlock();
@@ -3661,9 +3718,11 @@ void mtl_pool_finalize(const void *mem) {
         /* A different producer may have submitted after our snapshot. Reacquire
            recording and recheck, rather than destroying behind that producer. */
     }
+    uint64_t resume = pool_tick();
     if (wait.active) runtime_host_wait_acquired(&wait);
     uint64_t released = g_pool_stats && wait.released_at_ns ? runtime_now_ns() - wait.released_at_ns : 0;
     if (wait.active) runtime_host_wait_end(&wait);
+    pool_elapsed(PC_CORE, resume);
     if (g_pool_stats) {
         atomic_fetch_add(&g_pool_finalizes, 1);
         atomic_fetch_add(&g_pool_wait_ns, waited);
@@ -6418,7 +6477,9 @@ void vk_mem_report(void) {
     uint64_t r[8]; vk_res_mem(r);
     LOGV("memory image blocks: used/free %.3f/%.3f MiB (empty blocks retained for reuse)",
         r[7] / 1048576.0, (r[0] - r[7]) / 1048576.0);
-#ifdef __GLIBC__
+/* Report native-width counters on OHOS. The 32-bit interface cannot
+     * represent the heap size of a large scene. */
+#if defined(__GLIBC__) || defined(TOTK_OHOS)
     struct mallinfo2 mi = mallinfo2();
 #else
     struct mallinfo mi = mallinfo();

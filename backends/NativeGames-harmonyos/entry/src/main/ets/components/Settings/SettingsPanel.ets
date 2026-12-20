@@ -35,6 +35,7 @@ export struct SettingsPanel {
   @Link settings: TotkSettings;
   @State version: number = 0;   // bumped on every change: the cards re-read the map
   @State group: string = GROUPS[0];
+  private optionScroll: Scroller = new Scroller();
   @State wide: boolean = false;
   gameVersion: string = '1.4.3';
   applyLabel: string = '';
@@ -105,7 +106,12 @@ export struct SettingsPanel {
     .borderRadius(14)
     .backgroundColor(this.group === g ? alpha(GameProfile.accent, 0.2) : Color.Transparent)
     .border({ width: this.group === g ? 1 : 0, color: alpha(GameProfile.accent, 0.8) })
-    .onClick(() => { this.group = g; })
+    .onClick(() => {
+      if (this.group !== g) {
+        this.optionScroll.scrollEdge(Edge.Top);
+        this.group = g;
+      }
+    })
   }
 
   @Builder
@@ -160,7 +166,7 @@ export struct SettingsPanel {
 
   @Builder
   private options() {
-    Scroll() {
+    Scroll(this.optionScroll) {
       Column() {
         if (this.applyLabel.length > 0 && this.group === '性能' && PRESETS.length > 0) {
           Scroll() {

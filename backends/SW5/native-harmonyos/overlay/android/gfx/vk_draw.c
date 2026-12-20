@@ -4393,10 +4393,41 @@ static uint32_t pipe_write_mask(const pipe_key *k) {   /* the key's channel mask
  * reader and file checks strict. A state the format cannot encode stays live only. */
 static unsigned g_ohos_warm_workers = 1;
 static int g_ohos_warm_large;
+/* The generated pass-through vertex stage is not itself a seed key.
+ * Use the exact source mesh variant as a stable identifier. Loading
+ * requires that same verified source and its stage-0 companion. Never
+ * encode the synthetic suffix, mutate a live pipe or relax pso_valid. */
+static vk_shader *local_mesh_parent(vk_shader *vs) {
+    vk_shader *mesh = vs ? vs->mesh_source : NULL;
+    return mesh && vs->stage == 0 && mesh->stage == 5 && mesh->mesh_stage == 7 &&
+        mesh->mesh_vs == vs ? mesh : NULL;
+}
+static vk_shader *local_vertex_stage(const char *variant, int automatic, unsigned *recovered) {
+    vk_shader *vs = vk_shader_seed(variant, 0, 0);
+    if (vs || !automatic) return vs;
+    vk_shader *mesh = vk_shader_seed(variant, 5, 0);
+    if (!mesh || mesh->mesh_stage != 7) return NULL;
+    vs = vk_shader_mesh_vs(mesh);
+    if (!vs || vs->stage != 0 || mesh->mesh_vs != vs) return NULL;
+    ++*recovered;
+    return vs;
+}
+
 static void pso_collect_checked(pipe_ent *e) {
     if (!g_pso_collect) return;
     pso_record r;
-    pso_encode(&e->k, &r);
+    pipe_ent local;
+    pipe_ent *record = e;
+    vk_shader *mesh = local_mesh_parent(e->k.vs);
+    if (mesh) {
+        /* pso_collect_success reads k and capture and sets collected. */
+        memset(&local, 0, sizeof local);
+        local.k = e->k;
+        local.k.vs = mesh;
+        local.capture = e->capture;
+        record = &local;
+    }
+    pso_encode(&record->k, &r);
     r.capture = e->capture;
     if (pso_valid(&r)) {
         /* A prewarm is not evidence of a new in-game request. Do not inflate the
@@ -4413,7 +4444,13 @@ static void pso_collect_checked(pipe_ent *e) {
                 return;
             }
         }
-        pso_collect_success(e);
+        pso_collect_success(record);
+        if (mesh) {
+            e->collected = record->collected;
+            static unsigned learned;
+            if (e->collected && !(learned++ % 64))
+                LOGV("[pso-local] collected %u graphics states from mesh sources", learned);
+        }
         return;
     }
     static unsigned rejected;
@@ -5179,13 +5216,14 @@ void vk_pipeline_prewarm(void) {
      * automatic schedule can include later original indices instead. */
     if (slots) g_pw_completed = nx_pso_resumed(slots, g_pw_total, g_pw_done);
     pipe_ent *head = NULL, *tail = NULL;
+    unsigned mesh_restored = 0;
     if (records && g_pw_total > g_pw_completed && compile_threads()) {
         for (int priority = 1; priority >= 0; priority--) for (uint32_t j = 0; j < g_pw_total; j++) {
             uint32_t i = slots ? slots[j] : j;
             if (records[i].capture != (uint32_t)priority) continue;
             if (g_pw_done[i/8] >> (i%8) & 1) continue;
             pso_record *r = records+i; pipe_key k; pso_decode(r, &k);
-            k.vs = vk_shader_seed((const char *)r->key, 0, 0);
+            k.vs = local_vertex_stage((const char *)r->key, automatic, &mesh_restored);
             k.fs = r->key[80] ? vk_shader_seed((const char *)r->key+80, 1, pso_u32(r->key+160)) : NULL;
             if (!k.vs || (r->key[80] && !k.fs)) { g_pw_missing++; continue; }
             if (nvn_hm_get(&g_pipes, &k)) continue;
@@ -5197,6 +5235,7 @@ void vk_pipeline_prewarm(void) {
             if (tail) tail->next = e; else head = e; tail = e;
         }
     }
+    if (mesh_restored) LOGV("[pso-local] restored %u vertex stages from mesh sources", mesh_restored);
     free(slots);
     free(records);
     /* Large local sets use up to two helpers only when a third remains available

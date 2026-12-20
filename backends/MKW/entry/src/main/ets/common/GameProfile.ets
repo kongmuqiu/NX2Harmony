@@ -41,25 +41,18 @@ export class GameProfile {
 // The on-screen keys: Switch button bits (nn::hid), centre as fractions of the game area, size factor, ring colour,
 // pill width (PhoneControls.ets; KeySpec.ets). The runtime ORs the bits of every finger held (frontend_ohos.c
 // touch_merge_locked), so one key may hold two buttons.
-// Mario Kart World, held in both hands: the left thumb steers (the stick, PhoneControls: 0.15, 0.79) and has 道具 (L)
-// above it, so L and R can be held at once; the right thumb rests on 加速 (A) with 漂移 up-left of it (A + R: one
-// finger accelerates and hops / drifts, held for a charge jump), 刹车 (B) below R, 道具 (ZL) above A and 后视 (X)
-// further up; R alone (menus, a standing charge) sits left of 漂移; 暂停 (+) at the top beside the game menu's tab.
-// Menus: A confirms, B goes back, the stick moves. The other buttons (Y, −, D-pad, ZR, stick clicks): 按键布局 标准手柄.
-// Placement: 加速 and 道具 ZL lean on the right side bar of the 16:9 picture (on a 2848x1320 panel the bars are ~0.088
-// of the width each) and reach into the picture, 道具 L leans on the left one. The race rank on a 2848x1320 panel
-// starts near x=0.78, y=0.845. Keep B to its left, below R and clear of the optional right stick even when pressed.
-// TODO(P5): Check lap / item HUD placement on a race capture. Also try 道具
-// ZL as A + ZL (257) and 后视 as A + X (5), so the right thumb need not leave 加速 for them, as 漂移 does (they would
-// then also confirm in menus).
+// The racing layout leaves space below the left stick for the coin and lap counters.
+// Place the item and rear-view controls above the track map. Drift holds A + R.
+// The smaller R remains independent for menus and a standing charge. Use the
+// Standard layout for the full pad. These changes do not change any input masks.
 export const ACTION_KEYS: KeySpec[] = [
-  new KeySpec('道具 L', 'throw', 64, 0.085, 0.50, 1.05, '#FF5D6C'),
-  new KeySpec('加速 A', 'accel', 1, 0.92, 0.70, 1.35, '#35D07F'),
-  new KeySpec('漂移', 'drift', 129, 0.81, 0.58, 1.3, '#5B8CFF'),
+  new KeySpec('道具 L', 'throw', 64, 0.085, 0.427, 1.05, '#FF5D6C'),
+  new KeySpec('加速 A', 'accel', 1, 0.922, 0.751, 1.20, '#35D07F'),
+  new KeySpec('漂移', 'drift', 129, 0.716, 0.552, 1.21, '#5B8CFF'),
   new KeySpec('刹车 B', 'brake', 2, 0.722, 0.90, 1, '#FFC53D'),
-  new KeySpec('道具 ZL', 'throw', 256, 0.925, 0.43, 1.05, '#FF5D6C'),
-  new KeySpec('后视 X', 'eye', 4, 0.79, 0.33, 0.87, ''),
-  new KeySpec('R', '', 128, 0.70, 0.74, 0.8, '#5B8CFF'),
+  new KeySpec('道具 ZL', 'throw', 256, 0.901, 0.260, 1.02, '#FF5D6C'),
+  new KeySpec('后视 X', 'eye', 4, 0.767, 0.260, 0.87, ''),
+  new KeySpec('R', '', 128, 0.712, 0.737, 0.8, '#5B8CFF'),
   new KeySpec('暂停', 'pause', 1024, 0.61, 0.085, 0.75, '', 1.12),
 ];
 
@@ -122,7 +115,7 @@ export const GAME_PRESETS: Preset[] = [
 export const TIPS: string[] = [
   '游戏中点屏幕顶部中间的小标签（或用返回手势）打开游戏菜单：返回游戏、设置、触屏按键、按键布局',
   '打开游戏菜单不会暂停比赛：比赛中先点“暂停”键（+），再打开菜单',
-  '“漂移”键 = 加速 + R：一根拇指就能边加速边跳跃、漂移；只要 R 时用它左下方的小 R 键',
+  '“漂移”键 = 加速 + R：一根拇指就能边加速边跳跃、漂移；只要 R 时用它下方的小 R 键',
   '左右两边都有“道具”键（L、ZL），哪边顺手用哪边',
   '连接手柄后触屏按键会自动隐藏；在游戏菜单里可以强制显示',
   '每次开始游戏前都会自动备份存档，在“存档”页可以恢复',

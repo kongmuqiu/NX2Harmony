@@ -586,6 +586,8 @@ typedef struct vk_shader {
     VkShaderModule mod;
     uint32_t required_subgroup_size;
     VkDescriptorSetLayout dsl;
+    VkDescriptorUpdateTemplate primary_update; /* ordinary layout, same lifetime as the shader */
+    int primary_checked;
 #ifdef TOTK_OHOS
     VkDescriptorSetLayout dsl_push;   /* totk-ohos L26 TOTK_OHOS_PUSHDESC: dsl with the push flag (vk_shader.c); every graphics layout of this shader has it (vk_layout_of), so its set is pushed, never allocated or bound; NULL: as before */
 #endif

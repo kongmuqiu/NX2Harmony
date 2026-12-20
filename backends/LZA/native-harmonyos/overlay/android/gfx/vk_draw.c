@@ -4797,6 +4797,7 @@ static void support_fill(uint8_t *d, uint32_t w, uint32_t h) {   /* Ryujinx Supp
     for (int i = 0; i < 73; i++) { float one = 1; memcpy(d + 192 + 16 * i, &one, 4); }
 }
 typedef struct { VkDescriptorBufferInfo b; VkDescriptorImageInfo i; VkBufferView t; } dinfo;
+#include "vk_stage_sets.h"
 #ifdef TOTK_OHOS
 /* TOTK_VK_SB_ALIGN=<n>: the seed's storage accesses are relative to (base & -n) (set by the frontend from the seed's
    sb-align.txt). Only used when n is the device's own alignment; anything else keeps the reference's copy. */
@@ -5384,15 +5385,7 @@ static inline __attribute__((always_inline)) int bind_stage_body(VkCommandBuffer
         set = g_dsc[slot].set; g_stat_sets_reused++;
     } else {
         set = vk_alloc_set(sh->dsl);
-        /* Writes are only consumed on a cache miss; hits need only the resolved infos (also used by pass dumps). */
-        static VkWriteDescriptorSet *w; static size_t capw;
-        if ((size_t)sh->nb > capw) { capw = (size_t)sh->nb + 16; w = realloc(w, capw * sizeof *w); }
-        for (int i = 0, kk = 0; i < sh->nb; i++) {
-            const vk_bind *b = &sh->b[i]; dinfo *in = &info[kk]; kk += b->count;
-            w[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = b->binding, .descriptorCount = b->count, .descriptorType = (VkDescriptorType)b->dtype,
-                .pBufferInfo = &in->b, .pImageInfo = &in->i, .pTexelBufferView = &in->t};
-        }
-        vkUpdateDescriptorSets(V.dev, (uint32_t)sh->nb, w, 0, NULL);
+        nx_stage_update(sh, set, info);
         g_dsc[slot].sub = sub; g_dsc[slot].hash[0] = h[0]; g_dsc[slot].hash[1] = h[1]; g_dsc[slot].dsl = sh->dsl; g_dsc[slot].n = total; g_dsc[slot].set = set;
         g_stat_sets_new++;
     }
@@ -5405,24 +5398,21 @@ static inline __attribute__((always_inline)) int bind_stage_body(VkCommandBuffer
                 if (b->dtype == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->dtype == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
                     for (int e = 0; e < b->count; e++)
                         if (in[e].i.imageView == replay_source) in[e].i.imageView = vk_fg_canvas_view();
-                VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .dstSet=replay_set, .dstBinding=b->binding, .descriptorCount=b->count,
-                    .descriptorType=(VkDescriptorType)b->dtype, .pBufferInfo=&in->b,
-                    .pImageInfo=&in->i, .pTexelBufferView=&in->t};
-                vkUpdateDescriptorSets(V.dev,1,&write,0,NULL);
             }
+            nx_stage_update(sh, replay_set, info);
             FGX.record->final = 2; /* exact canvas input was replaced, not a shader-name-only guess */
         }
         if (FGX.record->final &&
                 atomic_load_explicit(&vk_fg_terminal_owned_active,memory_order_relaxed)) {
             for (int i=0,first=0;i<sh->nb;i++) {
                 const vk_bind *b=&sh->b[i]; dinfo *in=&info[first]; first+=b->count;
-                VkWriteDescriptorSet write={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .dstBinding=b->binding,.descriptorCount=b->count,
-                    .descriptorType=(VkDescriptorType)b->dtype,.pBufferInfo=&in->b,
-                    .pImageInfo=&in->i,.pTexelBufferView=&in->t};
-                if (!vk_fg_terminal_owned_binding(set_index,sh->dsl,&write,b->rw))
-                    vk_fg_terminal_owned_fail();
+                for (uint32_t e = 0; e < (uint32_t)b->count; e++) {
+                    VkWriteDescriptorSet write = nx_element_write(VK_NULL_HANDLE, b, &in[e], e);
+                    if (!vk_fg_terminal_owned_binding(set_index, sh->dsl, &write, b->rw)) {
+                        vk_fg_terminal_owned_fail();
+                        break;
+                    }
+                }
             }
         }
         FGX.record->sets[set_index] = replay_set;
@@ -6121,6 +6111,7 @@ static uint64_t g_present_n;
 const void *g_za_lastbind[4]; int g_za_lastmask[4]; unsigned g_za_bindn;
 #include "vk_za_anchor.h"
 static za_world_panel g_za_world_panel;
+static za_radar_group g_za_radar;
 /* Z-A's UI is nn::ui2d, as Tears of the Kingdom's: its pane vertex shaders (the menu's ce7eacf8, c4072c2b, 22cc0011,
    d4734e0e, 47a9db5b, read in their translation) take a corner of the unit quad (one float2 attribute), place it by
    c3[33] (size .xy, offset .zw, y down), move it by the pane's rows c3[4..6] and project it by c3[0..3]; c3 is NVN
@@ -6343,10 +6334,19 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
        whole width (a backdrop, a dimming layer, a curtain) is not squeezed; one from a side, at least 0.35 wide (a list
        panel, a background piece), keeps its outer side at the screen's edge and its inner side where the squeeze puts it,
        as the Mac backend's edge +-2 does. Narrower strips at a side stay squeezed with the pieces next to them. */
+    if (g_za_radar.step && !(vk_canvas_on && count == 6 && R.ncolor && R.ctex[0] &&
+                              vk_tex_canvas_window(R.ctex[0]))) g_za_radar.step = 0;
     if (vk_canvas_on && count == 6 && R.ncolor && R.ctex[0] && vk_tex_canvas_window(R.ctex[0])) {
         float shown = pres_shown_aspect(); double f = vk_ui_aspect_factor(shown);
         int side = 0; float x[2] = {0, 0}, pane[3] = {0, 0, 0};
         if (shown > 0 && f > 1) side = za_ui_side(dw, di, sh[0], x, pane);
+        int radar = 0;
+        if (shown > 0 && f > 1 && S.has_vp && side >= 0) {
+            radar = za_radar_layer(&g_za_radar, g_present_n, (uintptr_t)R.ctex[0],
+                               S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3],
+                               x[0], x[1], pane[0], pane[1], pane[2]);
+            if (radar) side = 0;
+        } else g_za_radar.step = 0;
         if (!(shown > 0 && f > 1 && side != 1 && S.has_vp)) g_za_world_panel.stage = 0;
         if (shown > 0 && f != 1 && side != 1) {
             extern int totk_window_crop[4];
@@ -6355,6 +6355,7 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
             float x0 = 0, y0 = 0, w = (float)target.width, h = (float)target.height;
             if (c[2] > 0 && c[3] > 0) { x0 = (float)c[0]; y0 = (float)c[1]; w = (float)c[2]; h = (float)c[3]; }
             g_ui_aspect = (vk_ui_aspect){f > 1 ? (float)(1 / f) : 1, f > 1 ? 1 : (float)f, x0 + w * 0.5f, y0 + h * 0.5f};
+            if (radar) g_ui_aspect.cx = za_radar_pivot(&g_za_radar);
             if (side >= 2 && x[1] - x[0] >= 0.35f && S.has_vp) {   /* x -> ax + (x - ax) * k: the outer side stays */
                 float X0 = S.vp[0][0] + (x[0] + 1) * 0.5f * S.vp[0][2], X1 = S.vp[0][0] + (x[1] + 1) * 0.5f * S.vp[0][2], cx = g_ui_aspect.cx, sx = g_ui_aspect.sx;
                 if (X1 - X0 > 1) {

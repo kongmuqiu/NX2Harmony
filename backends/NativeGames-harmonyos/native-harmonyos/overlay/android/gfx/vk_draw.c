@@ -5152,6 +5152,7 @@ static void support_fill(uint8_t *d, uint32_t w, uint32_t h) {   /* Ryujinx Supp
     for (int i = 0; i < 73; i++) { float one = 1; memcpy(d + 192 + 16 * i, &one, 4); }
 }
 typedef struct { VkDescriptorBufferInfo b; VkDescriptorImageInfo i; VkBufferView t; } dinfo;
+#include "vk_stage_sets.h"
 #ifdef TOTK_OHOS
 /* TOTK_VK_SB_ALIGN=<n>: the seed's storage accesses are relative to (base & -n) (set by the frontend from the seed's
    sb-align.txt). Only used when n is the device's own alignment; anything else keeps the reference's copy. */
@@ -5861,15 +5862,7 @@ static inline __attribute__((always_inline)) int bind_stage_body(VkCommandBuffer
         set = g_dsc[slot].set; g_stat_sets_reused++;
     } else {
         set = vk_alloc_set(sh->dsl);
-        /* Writes are only consumed on a cache miss; hits need only the resolved infos (also used by pass dumps). */
-        static VkWriteDescriptorSet *w; static size_t capw;
-        if ((size_t)sh->nb > capw) { capw = (size_t)sh->nb + 16; w = realloc(w, capw * sizeof *w); }
-        for (int i = 0, kk = 0; i < sh->nb; i++) {
-            const vk_bind *b = &sh->b[i]; dinfo *in = &info[kk]; kk += b->count;
-            w[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = b->binding, .descriptorCount = b->count, .descriptorType = (VkDescriptorType)b->dtype,
-                .pBufferInfo = &in->b, .pImageInfo = &in->i, .pTexelBufferView = &in->t};
-        }
-        vkUpdateDescriptorSets(V.dev, (uint32_t)sh->nb, w, 0, NULL);
+        nx_stage_update(sh, set, info);
         g_dsc[slot].sub = sub; g_dsc[slot].hash[0] = h[0]; g_dsc[slot].hash[1] = h[1]; g_dsc[slot].dsl = sh->dsl; g_dsc[slot].n = total; g_dsc[slot].set = set;
         g_stat_sets_new++;
     }
@@ -5882,24 +5875,21 @@ static inline __attribute__((always_inline)) int bind_stage_body(VkCommandBuffer
                 if (b->dtype == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->dtype == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
                     for (int e = 0; e < b->count; e++)
                         if (in[e].i.imageView == replay_source) in[e].i.imageView = vk_fg_canvas_view();
-                VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .dstSet=replay_set, .dstBinding=b->binding, .descriptorCount=b->count,
-                    .descriptorType=(VkDescriptorType)b->dtype, .pBufferInfo=&in->b,
-                    .pImageInfo=&in->i, .pTexelBufferView=&in->t};
-                vkUpdateDescriptorSets(V.dev,1,&write,0,NULL);
             }
+            nx_stage_update(sh, replay_set, info);
             FGX.record->final = 2; /* exact canvas input was replaced, not a shader-name-only guess */
         }
         if (FGX.record->final &&
                 atomic_load_explicit(&vk_fg_terminal_owned_active,memory_order_relaxed)) {
             for (int i=0,first=0;i<sh->nb;i++) {
                 const vk_bind *b=&sh->b[i]; dinfo *in=&info[first]; first+=b->count;
-                VkWriteDescriptorSet write={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .dstBinding=b->binding,.descriptorCount=b->count,
-                    .descriptorType=(VkDescriptorType)b->dtype,.pBufferInfo=&in->b,
-                    .pImageInfo=&in->i,.pTexelBufferView=&in->t};
-                if (!vk_fg_terminal_owned_binding(set_index,sh->dsl,&write,b->rw))
-                    vk_fg_terminal_owned_fail();
+                for (uint32_t e = 0; e < (uint32_t)b->count; e++) {
+                    VkWriteDescriptorSet write = nx_element_write(VK_NULL_HANDLE, b, &in[e], e);
+                    if (!vk_fg_terminal_owned_binding(set_index, sh->dsl, &write, b->rw)) {
+                        vk_fg_terminal_owned_fail();
+                        break;
+                    }
+                }
             }
         }
         FGX.record->sets[set_index] = replay_set;

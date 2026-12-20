@@ -770,6 +770,7 @@ typedef struct vk_shader {
     uint8_t pa_full;           /* TOTK_OHOS_MKW_PROBE_ATLAS (vk_probe_atlas.h): the probe filter's fragment output locations its module stores whole
                                   on every invocation, reading FragCoord.w alone; 0: not such a module, or not checked (switch off) */
 #endif
+    struct vk_shader *mesh_source; /* immutable once the generated vertex stage is published */
     struct vk_shader *mesh_vs;   /* a mesh kernel's pass-through vertex shader (<key>-meshvs), loaded at its first draw */
     /* oot-a108 (TOTK_OHOS_PRUNE_VARYINGS, vk_shader.c vk_shader_prune): masks of bit 4 * Location + Component */
     uint32_t vary_read[4];      /* fragment: the input components it loads */
@@ -842,6 +843,7 @@ void vk_prog_prepare(const prog_t *p); /* bind-time compute compilation, no vari
 VkPipelineLayout vk_layout_of(vk_shader *vs, vk_shader *fs);
 VkPipeline vk_compute_pipeline(vk_shader *cs, VkPipelineLayout *layout);
 void vk_compute_start(void);
+int vk_compute_mesh_mode(const vk_shader *sh);
 void vk_compute_prepare(vk_shader *cs); /* startup/replay only; immutable module/layout handed to worker */
 void vk_compute_stop(void);
 void vk_compute_report(void);

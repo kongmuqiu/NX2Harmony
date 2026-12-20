@@ -570,6 +570,8 @@ typedef struct vk_shader {
     VkShaderModule mod;
     uint32_t required_subgroup_size;
     VkDescriptorSetLayout dsl;
+    VkDescriptorUpdateTemplate primary_update; /* ordinary layout, same lifetime as the shader */
+    int primary_checked;
     int nb; vk_bind *b;
     uint8_t *c1; uint32_t c1_len;   /* the shader's own constant bank c1 (from its package) */
     uint32_t vin_mask;      /* vertex inputs read (location = NVN attribute) */
