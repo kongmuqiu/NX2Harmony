@@ -15,6 +15,7 @@ for t in [
     "test_oot_labels.py",
     "test_totk_feedback.py",
     "test_totk_reuse.py",
+    "test_za_upload.py",
     "test_mkw_snorm.py",
     "test_pc_bc.py",
     "test_learned.py",
@@ -27,6 +28,23 @@ for t in [
     subprocess.run([sys.executable, "-I", "-B", str(here / t)], check=True)
 with tempfile.TemporaryDirectory() as temp:
     p = Path(temp) / "test"
+    subprocess.run(
+        [
+            "gcc",
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(backends / "LZA/native-harmonyos/overlay/android/gfx"),
+            str(here / "test_za_glyph.c"),
+            "-o",
+            str(p),
+        ],
+        check=True,
+    )
+    subprocess.run([str(p)], check=True)
     subprocess.run(
         [
             "gcc",

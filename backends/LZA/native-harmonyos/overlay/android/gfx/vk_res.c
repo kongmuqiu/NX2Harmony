@@ -243,6 +243,13 @@ typedef struct vk_img {
 } vk_img;
 #ifdef TOTK_OHOS
 #include "vk_pool_index.h"
+#include "vk_za_glyph.h"
+typedef struct {
+    uint64_t pool;
+    VkImage image;
+    uint8_t cpu[ZA_GLYPH_BYTES];
+} za_glyph_state;
+static void za_glyph_report(uint64_t frame);
 static nx_span_index g_texture_spans;
 #endif
 struct vk_tex {
@@ -257,6 +264,7 @@ struct vk_tex {
     VkBuffer tb_buffer; VkDeviceSize tb_offset, tb_range;
 #ifdef TOTK_OHOS
     nx_span pool_span;
+    za_glyph_state *glyph;
 #endif
 };
 static nvn_hmap g_by_serial = {.klen = 8};          /* serial -> vk_tex */
@@ -867,6 +875,7 @@ static void churn_report(uint64_t frame);
 void vk_upload_report(uint64_t frame) {
 #ifdef TOTK_OHOS
     nxbc_report(frame);
+    za_glyph_report(frame);
 #endif
     upload_pool_stats s; upload_pool_stats_take(&s);
     uint64_t n = atomic_exchange(&g_win_uploads, 0), bytes = atomic_exchange(&g_win_upload_bytes, 0), ns = atomic_exchange(&g_win_upload_ns, 0);
@@ -960,6 +969,101 @@ static unsigned tex_audit_period(void) {
     return v;
 }
 static int tex_gpuw_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_OHOS_TEX_GPUW"); v = e && !strcmp(e, "1"); } return v; }
+/* Only the CPU-owned, single-channel NN UI font pages observed on Z-A.
+ * g_tex_mu serializes image lifetime, plans and shadow ownership. */
+static unsigned za_live_pages;
+static _Atomic uint64_t za_scans, za_scan_ns, za_parts, za_full, za_pending, za_sent;
+static void za_glyph_release(vk_tex *x) {
+    if (x->glyph) { free(x->glyph); x->glyph = NULL; za_live_pages--; }
+}
+static int za_glyph_allowed(const vk_tex *x) {
+    const tex_t *t = &x->t;
+    const vk_img *im = x->im;
+    return t->mem && t->pool && !t->pool->host &&
+           t->pool->flags == (NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED) &&
+           t->d.format == 0x01 && t->d.flags == (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_LINEAR) &&
+           t->d.target == NVN_TEXTURE_TARGET_2D && t->d.levels == 1 && t->d.depth == 1 &&
+           t->d.width == ZA_GLYPH_W && t->d.height == ZA_GLYPH_H && t->d.samples <= 1 &&
+           !t->has_layout && nvn_tex_linear_stride(&t->d) == ZA_GLYPH_W &&
+           t->L.size == ZA_GLYPH_BYTES && t->L.layer_size == ZA_GLYPH_BYTES && t->L.layers == 1 &&
+           im && im->fmt == VK_FORMAT_R8_UNORM && im->w == ZA_GLYPH_W && im->h == ZA_GLYPH_H &&
+           im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->type == VK_IMAGE_TYPE_2D &&
+           im->layers == 1 && im->levels == 1 && im->samples == 1 && !im->mipdrop &&
+           !im->gpu_written && !im->shared && !im->wbrefs && x->mirrored;
+}
+static int za_glyph_upload(vk_tex *x) {
+    const tex_t *t = &x->t;
+    if (!za_glyph_allowed(x) || nvn_dirty_tracked(t->mem, t->L.size) || vk_off("glyphrows")) return 0;
+    if (!vk_za_glyph_idle((uintptr_t)t->mem, t->L.size)) { atomic_fetch_add(&za_pending, 1); return 0; }
+    VkCommandBuffer cb = vk_pre_cb();
+    uint64_t pool = vk_wb_pool_identity(t->pool, t->mem, t->L.size);
+    if (!pool) return 0;
+    if (x->glyph && (x->glyph->pool != pool || x->glyph->image != x->im->img))
+        za_glyph_release(x);
+    /* The existing whole-atlas check still runs for each submission. Only inspect
+       individual bands once a change has been reported, never on steady draws. */
+    za_glyph_plan work, *p = &work;
+    if (!x->glyph) {
+        if (za_live_pages >= 2) return 0;
+        x->glyph = malloc(sizeof *x->glyph);
+        if (!x->glyph) return 0;
+        za_live_pages++;
+        x->glyph->pool = pool; x->glyph->image = x->im->img;
+        za_glyph_full(p);
+    } else {
+        if (!vk_wb_pool_lock(pool, t->mem, t->L.size)) return 0;
+        uint64_t begin = host_now_ns();
+        int changed = za_glyph_compare(p, x->glyph->cpu, t->mem);
+        vk_wb_pool_unlock();
+        atomic_fetch_add(&za_scans, 1);
+        atomic_fetch_add(&za_scan_ns, host_now_ns() - begin);
+        if (!changed) return 1;
+    }
+    za_glyph_state *s = x->glyph;
+    VkBuffer buffer;
+    VkDeviceSize base;
+    uint8_t *target = vk_transient(p->bytes, 16, &buffer, &base);
+    if (!target || !vk_wb_pool_lock(pool, t->mem, t->L.size)) return 0;
+    za_glyph_stage(p, s->cpu, t->mem, target);
+    vk_wb_pool_unlock();
+    VkBufferImageCopy regions[ZA_GLYPH_RUNS];
+    size_t offset = 0;
+    for (unsigned i = 0; i < p->count; i++) {
+        const za_glyph_span *v = &p->spans[i];
+        regions[i] = (VkBufferImageCopy){.bufferOffset = base + offset,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .imageOffset = {0, (int32_t)v->y, 0}, .imageExtent = {ZA_GLYPH_W, v->rows, 1}};
+        offset += (size_t)v->rows * ZA_GLYPH_W;
+    }
+    vk_barrier_all(cb);
+    if (vk_gpuprof_on) vk_gpuprof_scope_begin(cb, "upload");
+    vkCmdCopyBufferToImage(cb, buffer, x->im->img, VK_IMAGE_LAYOUT_GENERAL, p->count, regions);
+    vk_pso_life_external_write(x, 0, 0, 1, "upload");
+    totk_ft_count(FT_COUNT_TEX_UPLOADS, 1);
+    vk_barrier_all(cb);
+    if (vk_gpuprof_on) vk_gpuprof_scope_end(cb);
+    /* Stamp the captured pixels, including untouched rows. A CPU store to a clean
+       row during staging will be visible on the next audit. */
+    x->fgen = flush_gen_now();
+    x->chash = tex_content_hash(s->cpu, ZA_GLYPH_BYTES);
+    x->im->share_hash = 0;
+    g_stat_upload_bytes += p->bytes;
+    atomic_fetch_add(&g_win_upload_bytes, p->bytes);
+    atomic_fetch_add(&za_sent, p->bytes);
+    if (p->bytes == ZA_GLYPH_BYTES) atomic_fetch_add(&za_full, 1);
+    else atomic_fetch_add(&za_parts, 1);
+    return 1;
+}
+static void za_glyph_report(uint64_t frame) {
+    uint64_t n = atomic_exchange(&za_scans, 0), cost = atomic_exchange(&za_scan_ns, 0);
+    uint64_t full = atomic_exchange(&za_full, 0), part = atomic_exchange(&za_parts, 0);
+    uint64_t bytes = atomic_exchange(&za_sent, 0), fallback = atomic_exchange(&za_pending, 0);
+    if (n || full || part || fallback)
+        LOGV("[glyph-rows] frame=%llu scans=%llu compare_ms=%.3f full=%llu partial=%llu bytes=%llu fallback=%llu",
+             (unsigned long long)frame, (unsigned long long)n, cost / 1e6, (unsigned long long)full,
+             (unsigned long long)part, (unsigned long long)bytes, (unsigned long long)fallback);
+}
+
 static int tex_content_changed(vk_tex *x) {
     const tex_t *t = &x->t;
     uint64_t fr = &g_frame_pub ? __atomic_load_n(&g_frame_pub, __ATOMIC_RELAXED) : vk_submit_serial();
@@ -1008,6 +1112,8 @@ static void upload_inner(vk_tex *x) {
     x->stamp = nvn_dirty_now();   /* before the copy: a write during it is newer than this content */
     nvn_dirty_protect(t->mem, t->L.size);
 #ifdef TOTK_OHOS
+    if (t->d.format == 0x01 && za_glyph_upload(x)) return;
+    za_glyph_release(x);
     if (!nvn_dirty_tracked(t->mem, t->L.size)) { x->fgen = flush_gen_now(); x->chash = tex_content_hash(t->mem, (size_t)t->L.size); im->share_hash = x->chash; }   /* before the copy, as the stamp */
     else im->share_hash = 0;
 #endif
@@ -1108,6 +1214,9 @@ static void upload(vk_tex *x) {
 
 static void tex_drop_locked(vk_tex *x) {
     if (!x) return;
+#ifdef TOTK_OHOS
+    za_glyph_release(x);
+#endif
     tex_stamp_drop(x->identity);
     texcopy_resource("drop", x);
     if (x->tbv) retire_bview(x->tbv, x->tb_buffer);
@@ -1231,6 +1340,9 @@ static vk_tex *tex_get_inner(const tex_t *t) {
         x->csub = sub;
         stor_key k; vk_img *g = NULL;
         if (mirshare_on() && stor_key_of(t, &k) && (g = nvn_hm_get(&g_by_storage, &k)) && g != x->im && g->gpu_written) {
+#ifdef TOTK_OHOS
+            za_glyph_release(x);
+#endif
             retire_img(x->im); x->im = g; g->refs++; __atomic_store_n(&x->mirrored, 0, __ATOMIC_RELAXED); g_stat_switched++;   /* the GPU renders this storage now */
             tex_stamp_bump(&x->identity);
             texcopy_resource("switch", x);
@@ -1341,6 +1453,9 @@ void mtl_tex_release(tex_t *t) {
 }
 static void invalidate_pool_texture(void *ptr) {
     vk_tex *x = ptr;
+#ifdef TOTK_OHOS
+    if (x->glyph) { za_glyph_release(x); x->chash = 0; }
+#endif
     tex_stamp_bump(&x->identity);
     x->csub = 0;
     x->stamp = 0;
@@ -2237,6 +2352,7 @@ static void tex_mark_gpu_written_inner(vk_tex *x) {
     if (x->im->gpu_written && !x->mirrored && !x->cpu_pool && !wb_tile_match(&x->t)) return;
     pthread_mutex_lock(&g_tex_mu);
 #ifdef TOTK_OHOS
+    za_glyph_release(x);
     if (!x->im->gpu_written && x->cpu_pool && !nvn_dirty_tracked(x->t.mem, x->t.L.size)) {
         static int said; if (said++ < 64)
             LOGV("[tex-gpuw] CPU-pool texture %p %ux%ux%u format %#x (%llu bytes, pool flags %#x) is now GPU-written: its CPU changes are %s",

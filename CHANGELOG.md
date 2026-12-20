@@ -6,6 +6,8 @@
 
 ## 尚未发布
 
+- 宝可梦传说 Z-A 在切换道具和招式说明时只上传字库发生变化的连续行。保留原检查频率，最多为两张字库留出 8 MiB。存在待完成的 GPU 写入或无法安全复制时，沿用原上传方式。
+
 ## 0.5.3 · 2026-12-20 · 王国之泪贴图复用与工具版本显示
 
 - 《王国之泪》1.4.3 复用已经释放的 BC 和 ASTC 8×6 图像，减少打开地图、相机和返回场景时的重复上传。复用前检查内存池、排布和内容，显存紧张时回收。
@@ -125,6 +127,8 @@
 Versions are major.minor.patch. Each names the game versions it can build (see `games.tsv`).
 
 ### Unreleased
+
+- Pokémon Legends Z-A uploads changed bands of its font atlas when switching item and move descriptions. The normal checks still run on every eligible submission. Two CPU copies use at most 8 MiB for pixels. Pending GPU writes or unavailable staging retain the existing upload path.
 
 ### 0.5.3 · 2026-12-20 · Texture reuse in Tears of the Kingdom and tool version display
 

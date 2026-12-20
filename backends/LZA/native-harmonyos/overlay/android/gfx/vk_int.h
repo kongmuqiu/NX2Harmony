@@ -278,6 +278,9 @@ static inline void vk_rec_service_check(void) {
 void vk_rec_service_test_stats(uint64_t v[8]); /* queued, inline, cooperative, deferred, delay/hold maxima, p50/p99 upper ns */
 #endif
 uint64_t vk_counter_samples(void);   /* recording-time cumulative synthetic samples (precise queries are separate) */
+#ifdef TOTK_OHOS
+int vk_za_glyph_idle(uint64_t addr, uint64_t size);
+#endif
 int vk_ub_pending(uint64_t addr, uint64_t n);   /* does [addr, +n) overlap logged updates not yet in memory */
 /* Totals since the last call, under the recording lock. CPU and raw elapsed include waits;
    replay_ms retains the legacy elapsed-minus-explicit-GPU-waits definition. */

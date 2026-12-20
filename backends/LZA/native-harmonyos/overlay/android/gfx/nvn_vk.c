@@ -4392,6 +4392,19 @@ static int gw_pending(uint64_t lo, uint64_t hi, uint64_t done) {   /* caller hol
         if (lo < g_gw[i].hi && (!g_gw[i].fence || g_gw[i].fence > done)) return 1;
     return 0;
 }
+#ifdef TOTK_OHOS
+/* Only use a CPU-side atlas snapshot if all GPU and uniform writers to the
+   linear guest source are known to be finished. Caller is the recording owner. */
+int vk_za_glyph_idle(uint64_t addr, uint64_t size) {
+    if (!addr || size != (4u << 20) || addr + size < addr || !snap_on() ||
+        vk_lag_capture_on() || vk_fg_enabled() || ub_address(addr, size) != addr ||
+        vk_ub_pending(addr, size)) return 0;
+    pthread_mutex_lock(&g_gw_mu);
+    int pending = gw_pending(addr, addr + size, atomic_load_explicit(&g_done, memory_order_acquire));
+    pthread_mutex_unlock(&g_gw_mu);
+    return !pending;
+}
+#endif
 /* An identical unsealed range is already pending and receives the same fence at the next seal, so it is not added
    again (one buffer for many dispatches). Caller holds g_gw_mu. */
 static void gw_add(uint64_t lo, uint64_t hi) {
