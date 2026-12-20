@@ -361,7 +361,13 @@ static const char *totk_start_once(const char *files_dir) {
     /* Defaults the reference only turns on for __ANDROID__ (this target is not): parallel recording (vk_record.c, two
        recorder workers: the walker alone spent 70-85 ms a frame recording in the cave) and asynchronous preemption of
        the virtual cores (threads.c: without it a save loading into the overworld can hang for good). */
-#ifdef TOTK_GAME_OOT
+#if defined(TOTK_GAME_SW5)
+    /* The mounted character's cape can stretch to the edge of the screen
+     * with deferred secondary recording. Resolve and record the draw on
+     * the owner thread. Keep explicit developer overrides and parallel
+     * texture conversion independent of this choice. */
+    setenv("TOTK_VK_REC_THREADS", "0", 0);
+#elif defined(TOTK_GAME_OOT)
     setenv("TOTK_VK_REC_THREADS", "1", 0);   /* one worker: a third fewer recorder contexts (oot-a89: with two the phone had 0.84 GB left when gameplay starts and killed the game; with one 0.99 GB), same frame rate */
 #elif defined(TOTK_GAME_MKW)
     /* Mario Kart World: two workers (P6 S1, 2026-11-21: with TOTK_VK_REC_PUSH_LOCK and RECW_CPUS=8 below, 20 fps in the race
