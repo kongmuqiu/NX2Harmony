@@ -1366,6 +1366,24 @@ static int back_pool(pool_ent *e) {
 #endif
     return 1;
 }
+#ifdef TOTK_OHOS
+/* The old native buffer remains mapped and GPU-quiet until the replacement
+ * contains every byte. Copying into a fresh memfd with pwrite avoids the
+ * temporary shared mapping and its userspace page faults. On any failure the
+ * caller rewrites the entire range through the original mapping path. */
+static int pool_write_all(int fd, const void *src, size_t size) {
+    size_t offset = 0;
+    while (offset < size) {
+        size_t n = size - offset;
+        if (n > (16u << 20)) n = 16u << 20;
+        ssize_t wrote = pwrite(fd, (const uint8_t *)src + offset, n, (off_t)offset);
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0 || (size_t)wrote > n) return 0;
+        offset += (size_t)wrote;
+    }
+    return 1;
+}
+#endif
 static void unback_pool(pool_ent *e) {
     size_t size = e->end - e->base;
 #ifdef TOTK_OHOS
@@ -1373,18 +1391,43 @@ static void unback_pool(pool_ent *e) {
        The contents go into a memfd that one mmap(MAP_FIXED) puts in place instead: still one step, still shared pages
        (totk_vpool.c's mremap(old_size 0) aliases need shared mappings). */
     if (e->fd >= 0 && g_pool_mode == POOLS_OHOS) {
+        uint64_t t0 = g_hitch_on ? host_now_ns() : 0;
         int mfd = (int)syscall(SYS_memfd_create, "totk-pool", MFD_CLOEXEC);
         if (mfd < 0 || ftruncate(mfd, (off_t)size)) DIE("pool %#llx: memfd: %s", (unsigned long long)e->base, strerror(errno));
-        void *tmp = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
-        if (tmp == MAP_FAILED) DIE("pool %#llx: memfd mapping: %s", (unsigned long long)e->base, strerror(errno));
-        memcpy(tmp, (void *)e->base, size);
-        if (mmap((void *)e->base, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, mfd, 0) != (void *)e->base) {
-            int err = errno;
-            if (munmap((void *)e->base, size) || mmap((void *)e->base, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, mfd, 0) != (void *)e->base)
-                DIE("pool %#llx+%#zx: restoring guest pages over the native buffer: %s (then %s)", (unsigned long long)e->base, size, strerror(err), strerror(errno));
-            LOGV("pool %#llx+%#zx: native buffer unmapped first (MAP_FIXED over it: %s)", (unsigned long long)e->base, size, strerror(err));
+        static int direct = -1; /* g_pool_mu */
+        if (direct < 0) {
+            const char *opt = getenv("TOTK_OHOS_POOL_DIRECT");
+            direct = !opt || strcmp(opt, "0") != 0;
         }
-        munmap(tmp, size); close(mfd);
+        void *tmp = MAP_FAILED;
+        int written = direct && pool_write_all(mfd, (const void *)e->base, size);
+        if (!written) {
+            tmp = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+            if (tmp == MAP_FAILED) DIE("pool %#llx: memfd mapping: %s", (unsigned long long)e->base, strerror(errno));
+            memcpy(tmp, (void *)e->base, size);
+        }
+        int retry_err = 0;
+        if (mmap((void *)e->base, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, mfd, 0) != (void *)e->base) {
+            retry_err = errno;
+            if (munmap((void *)e->base, size) || mmap((void *)e->base, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, mfd, 0) != (void *)e->base)
+                DIE("pool %#llx+%#zx: restoring guest pages over the native buffer: %s (then %s)", (unsigned long long)e->base, size, strerror(retry_err), strerror(errno));
+        }
+        if (tmp != MAP_FAILED) munmap(tmp, size);
+        close(mfd);
+        /* unback_pool runs under g_pool_mu. Mark the mapping complete before
+         * logging. A large level can restore thousands of small buffers. */
+        static uint64_t retries;
+        if (retry_err && (++retries <= 2 || retry_err != EINVAL || !(retries & (retries-1))))
+            LOGV("[pool-restore] native buffer unmapped first (%llu total, MAP_FIXED: %s)",
+                 (unsigned long long)retries, strerror(retry_err));
+        if (t0) {
+            static uint64_t total, bytes, by_write, elapsed;
+            ++total; bytes += size; by_write += written; elapsed += host_now_ns() - t0;
+            if (total == 1 || !(total % 512))
+                LOGV("[pool-restore] count=%llu bytes=%llu direct=%llu copy=%llu unmap=%llu ms=%.3f",
+                     (unsigned long long)total, (unsigned long long)bytes, (unsigned long long)by_write,
+                     (unsigned long long)(total - by_write), (unsigned long long)retries, elapsed / 1e6);
+        }
         close(e->fd); e->fd = -1;
     }
 #endif
