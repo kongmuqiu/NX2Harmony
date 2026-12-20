@@ -68,6 +68,7 @@ The packed app is portable: settings, the backends' locations, the icon cache an
 
 ## What's new
 
+- **0.5.2 · Tears of the Kingdom camera.** Rebuild the 1.4.3 app for subject names, focus frames and Compendium registration. [Changes](CHANGELOG.md)
 - **0.5.1 · Wireless phone selection.** Choose an HDC address on the setup page. Only that address is retried during this session. [Connect a phone](docs/install.md#set-up-the-phone)
 - **0.5.0 · In-game settings.** Open the HarmonyOS panel from the game's menu button, preview how the picture fits and change touch controls during play. Large local warmup lists now include newly visited scenes. See [in-game settings](docs/in-game-settings.md). Rebuild the apps on the phone to use this source update.
 - **0.4.0 · Source update.** Prepare supported textures locally, check shader request counts and warm pipelines on a return visit. Fixes include long-session command memory in Samurai Warriors 5, projected NPC panels in Z-A, safer save imports and touch input recovery. See [local rendering](docs/local-rendering.md). The six supported game versions are unchanged. Results vary by scene and device.
@@ -215,6 +216,7 @@ NX2Harmony 是一个 Windows 桌面软件，另带命令行。它用你自己的
 
 ## 更新说明
 
+- **0.5.2 · 王国之泪相机。** 重新构建 1.4.3 版本，恢复目标名称、识别框和图鉴登记。见[更新记录](CHANGELOG.md)。
 - **0.5.1 · 无线连接。** 在环境页选择无线调试地址，本次使用期间只重试这个地址。见[准备手机](docs/install.zh-CN.md#准备手机)。
 - **0.5.0 · 游戏内设置。** 用游戏菜单键调出鸿蒙设置入口，可即时预览画面范围、切换触控选项。较大的预热列表也会优先准备近期进入的场景。详见[游玩时调整鸿蒙设置](docs/in-game-settings.zh-CN.md)。使用本次源码更新需要重新构建并覆盖安装手机应用。
 - **0.4.0 · 源码更新。** 新增可选的电脑端贴图预转换、着色器请求统计和手机管线预热。修复战国无双 5 长时间游玩的命令副本积累、宝可梦 Z-A 的对话气泡位置、存档导入保护和触控释放问题。详见[本机渲染准备](docs/local-rendering.zh-CN.md)。支持的六款游戏版本不变，实际表现取决于设备和场景。

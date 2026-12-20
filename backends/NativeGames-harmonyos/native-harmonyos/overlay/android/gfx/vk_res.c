@@ -1596,9 +1596,21 @@ void vk_end_rendering(void);
    boundaries), never a blocking recording-lock acquisition behind unrelated walking work.
    TOTK_VK_WRITEBACK=1 retains blocking invalidate readback independently. Both paths share copies/layout/landing.
    One active rendering per storage range; newer image or buffer writes cancel any older staged result. */
+/* The camera consumes three small images one frame later. On OHOS their mapped pools can
+   reject page protection. Only these explicitly invalidated ranges get a byte guard. The
+   recording owner and g_tex_mu serialize slots, including transfer to the landing list. */
+enum { WB_FEEDBACK_BYTES = 512, WB_FEEDBACK_SLOTS = 12, WB_FEEDBACK_MAX_AGE = 60 };
+typedef struct { int busy; uint8_t original[WB_FEEDBACK_BYTES]; } wb_feedback;
+typedef struct { VkBuffer buffer; VkDeviceMemory memory; uint8_t *bytes; uint64_t allocation; } wb_storage;
+static wb_storage g_feedback_storage;
+static uint64_t g_feedback_last, g_feedback_allocations;
+static wb_feedback g_feedback[WB_FEEDBACK_SLOTS];
+static uint64_t g_feedback_staged, g_feedback_landed, g_feedback_changed, g_feedback_expired;
+static uint64_t g_feedback_failed, g_wb_no_watch;
 typedef struct {
     tex_t t; vk_img *im; uint64_t stamp, sub, producer, pool, quiet, tile_version;
-    VkBuffer buffer; VkDeviceMemory memory; uint8_t *bytes; uint64_t fence, allocation;
+    wb_feedback *feedback;
+    wb_storage staging; uint64_t fence;
     void *watch; int cancelled, tracked, fresh_invalidate;
     uint64_t land_pos, land_src;
     unsigned land_level, land_layer;
@@ -1829,13 +1841,60 @@ static void wb_unref(vk_img *im) {
     if (im->shared) { if (!im->refs) im->idle_sub = vk_submit_serial(); }
     else if (!im->wbrefs && im->orphan) retire_img(im);
 }
-static void wb_staging_free(wb_ent *e) {
-    if (!e->buffer) return;
+static void wb_feedback_release(wb_ent *e) {
+    if (e->feedback) { e->feedback->busy = 0; e->feedback = NULL; }
+}
+static int wb_feedback_target(const tex_t *t, const vk_img *im) {
+    if (t->L.size != WB_FEEDBACK_BYTES || t->L.layer_size != WB_FEEDBACK_BYTES || t->L.layers != 1 ||
+        t->d.width != 4 || t->d.height != 4 || t->d.depth != 1 || t->d.levels != 1 ||
+        t->d.target != NVN_TEXTURE_TARGET_2D || t->d.samples > 1 ||
+        t->d.flags != NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET || nvn_tex_linear_stride(&t->d) != 128 ||
+        !t->pool || t->pool->host || t->pool->flags != (NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED) ||
+        im->type != VK_IMAGE_TYPE_2D || im->w != 4 || im->h != 4 || im->layers != 1 || im->levels != 1 ||
+        im->samples != 1 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !(im->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+        return 0;
+    return (t->d.format == NVN_FORMAT_RGBA16 && im->fmt == VK_FORMAT_R16G16B16A16_UNORM) ||
+           (t->d.format == NVN_FORMAT_RGBA32F && im->fmt == VK_FORMAT_R32G32B32A32_SFLOAT);
+}
+static void wb_feedback_arm(wb_ent *e) {
+    wb_feedback_release(e); /* even a coalesced note may have a different producer */
+#ifdef TOTK_OHOS
+    if (e->tracked || !wb_feedback_target(&e->t, e->im) || !settled_on() || !invalidate_on() || wb_on() ||
+        vk_off("camerawb") || nvn_dirty_tracked(e->t.mem, e->t.L.size)) return;
+    unsigned i = 0;
+    while (i < WB_FEEDBACK_SLOTS && g_feedback[i].busy) i++;
+    if (i == WB_FEEDBACK_SLOTS || !vk_wb_pool_lock(e->pool, e->t.mem, e->t.L.size)) {
+        g_feedback_failed++; return;
+    }
+    e->feedback = &g_feedback[i];
+    e->feedback->busy = 1;
+    memcpy(e->feedback->original, e->t.mem, WB_FEEDBACK_BYTES);
+    vk_wb_pool_unlock();
+#endif
+}
+/* Called while the registration lock is held, after completion of the copy ticket. */
+static int wb_feedback_fresh(const wb_ent *e, enum wb_land_mode mode) {
+    return (mode == WB_INVALIDATE || mode == WB_INVALIDATE_TRY) &&
+           !nvn_dirty_tracked(e->t.mem, WB_FEEDBACK_BYTES) &&
+           !memcmp(e->feedback->original, e->t.mem, WB_FEEDBACK_BYTES);
+}
+static void wb_storage_free(wb_storage *s) {
+    if (!s->buffer) return;
     uint64_t start = host_now_ns();
-    vkUnmapMemory(V.dev, e->memory); vkDestroyBuffer(V.dev, e->buffer, NULL);
-    vk_memory_release(e->memory, VK_MEMORY_READBACK); g_set_staging -= e->allocation;
-    e->buffer = VK_NULL_HANDLE; e->memory = VK_NULL_HANDLE; e->bytes = NULL; e->allocation = e->fence = 0;
+    vkUnmapMemory(V.dev, s->memory); vkDestroyBuffer(V.dev, s->buffer, NULL);
+    vk_memory_release(s->memory, VK_MEMORY_READBACK); g_set_staging -= s->allocation;
+    *s = (wb_storage){0};
     wb_diag_end(WB_D_FREE, start);
+}
+static void wb_staging_free(wb_ent *e) {
+    wb_feedback_release(e);
+    wb_storage_free(&e->staging);
+}
+static void wb_feedback_trim(uint64_t sub) {
+    if (!g_feedback_storage.buffer || sub - g_feedback_last <= WB_FEEDBACK_MAX_AGE) return;
+    /* A cancelled copy retains its slot up to its fence. Detached consumers also own slots. */
+    for (unsigned i = 0; i < WB_FEEDBACK_SLOTS; i++) if (g_feedback[i].busy) return;
+    wb_storage_free(&g_feedback_storage);
 }
 static void wb_ent_drop_locked(int i) {
     wb_lookup_remove(i);
@@ -1853,6 +1912,10 @@ static void wb_cancel_locked(int i) {
 static int wb_overlap(const wb_ent *e, uint64_t a, uint64_t n) {
     uint64_t m = (uint64_t)(uintptr_t)e->t.mem;
     return m < a + n && a < m + e->t.L.size;
+}
+static int wb_consumer_matches(const wb_ent *e, uint64_t address, uint64_t n) {
+    if (e->feedback) return address == (uintptr_t)e->t.mem && n == e->t.L.size;
+    return wb_overlap(e, address, n);
 }
 static void *wb_watch_arm(const tex_t *t, uint64_t stamp) {
     if (cpu_disarm_on()) return nvn_dirty_wb_watch(t->mem, t->L.size, stamp);
@@ -1888,7 +1951,8 @@ static void wb_note_locked(vk_tex *x) {
                 e->watch = wb_watch_arm(t, stamp);
             }
             e->t = *t; e->stamp = stamp; e->sub = sub; e->producer = mtl_last_fence() + 1; e->pool = pool; e->tile_version = tile_version;
-            e->tracked = wb_watch_tracked(t, e->watch); wb_lookup_set(i, e); return;
+            e->tracked = wb_watch_tracked(t, e->watch);
+            wb_feedback_arm(e); wb_lookup_set(i, e); return;
         }
         wb_tile_event(e->tile_version, "image-superseded", 0, 0);
         int before = g_nwb; g_set_superseded++; wb_cancel_locked(i);
@@ -1899,6 +1963,7 @@ static void wb_note_locked(vk_tex *x) {
     g_wb[g_nwb++] = (wb_ent){.t = *t, .im = x->im, .stamp = stamp, .sub = sub, .producer = mtl_last_fence() + 1,
         .pool = pool, .quiet = wb_quiet_for(t, pool), .watch = wb_watch_arm(t, stamp), .tile_version = tile_version};
     g_wb[g_nwb - 1].tracked = wb_watch_tracked(t, g_wb[g_nwb - 1].watch);
+    wb_feedback_arm(&g_wb[g_nwb - 1]);
     wb_lookup_set(g_nwb - 1, &g_wb[g_nwb - 1]);
 }
 /* GPU copies into guest storage are newer than any rendering covering it. */
@@ -1957,28 +2022,56 @@ static void wb_cpu_detail(const wb_ent *e, const char *reason) {
         (unsigned long long)e->stamp, (unsigned long long)nvn_dirty_now());
     wb_tile_event(e->tile_version, reason, 0, 0);
 }
-static int wb_copy_inner(wb_ent *e) {
-    wb_shape s = wb_layout(e); size_t total = 0;
-    for (unsigned l = 0; l < s.levels; l++) total += wb_level_size(e, s, l) * s.layers;
+static int wb_storage_alloc(wb_storage *s, size_t total) {
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = total, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-    if (vkCreateBuffer(V.dev, &bci, NULL, &e->buffer)) return 0;
-    VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, e->buffer, &req);
+    VkBuffer buffer;
+    if (vkCreateBuffer(V.dev, &bci, NULL, &buffer)) return 0;
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, buffer, &req);
     int type = vk_pick_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = (uint32_t)type};
-    if (type < 0 || vk_memory_allocate(&mai, &e->memory, VK_MEMORY_READBACK)) {
-        vkDestroyBuffer(V.dev, e->buffer, NULL); e->buffer = VK_NULL_HANDLE; return 0;
+    VkDeviceMemory memory;
+    if (type < 0 || vk_memory_allocate(&mai, &memory, VK_MEMORY_READBACK)) {
+        vkDestroyBuffer(V.dev, buffer, NULL); return 0;
     }
-    VKCHECK(vkBindBufferMemory(V.dev, e->buffer, e->memory, 0));
-    VKCHECK(vkMapMemory(V.dev, e->memory, 0, VK_WHOLE_SIZE, 0, (void **)&e->bytes));
-    e->allocation = req.size; g_set_staging += req.size;
+    void *mapped;
+    if (vkBindBufferMemory(V.dev, buffer, memory, 0) ||
+        vkMapMemory(V.dev, memory, 0, VK_WHOLE_SIZE, 0, &mapped)) {
+        vkDestroyBuffer(V.dev, buffer, NULL);
+        vk_memory_release(memory, VK_MEMORY_READBACK); return 0;
+    }
+    *s = (wb_storage){buffer, memory, mapped, req.size}; g_set_staging += req.size;
+    return 1;
+}
+static int wb_copy_target(wb_ent *e, size_t total, VkBuffer *buffer, size_t *offset) {
+    if (!e->feedback) {
+        if (!wb_storage_alloc(&e->staging, total)) return 0;
+        *buffer = e->staging.buffer; *offset = 0; return 1;
+    }
+    /* Each live guard owns an independent aligned slice in coherent memory. The landing
+       borrows only the mapped pointer. Keep the shared handles out of per-entry cleanup. */
+    if (!total || total > WB_FEEDBACK_BYTES) return 0;
+    if (!g_feedback_storage.buffer) {
+        if (!wb_storage_alloc(&g_feedback_storage, WB_FEEDBACK_BYTES * WB_FEEDBACK_SLOTS)) return 0;
+        g_feedback_allocations++;
+    }
+    *offset = (size_t)(e->feedback - g_feedback) * WB_FEEDBACK_BYTES;
+    *buffer = g_feedback_storage.buffer;
+    e->staging.bytes = g_feedback_storage.bytes + *offset;
+    g_feedback_last = vk_submit_serial();
+    return 1;
+}
+static int wb_copy_inner(wb_ent *e) {
+    wb_shape s = wb_layout(e); size_t total = 0, o;
+    for (unsigned l = 0; l < s.levels; l++) total += wb_level_size(e, s, l) * s.layers;
+    VkBuffer buffer;
+    if (!wb_copy_target(e, total, &buffer, &o)) return 0;
     vk_tex alias = {.im = e->im}; vk_tex_native_read(&alias);
     VkCommandBuffer cb = vk_cb(); vk_barrier_all(cb);
     if (vk_gpuprof_on) vk_gpuprof_scope_begin(cb, "transfer");
-    size_t o = 0;
     for (unsigned l = 0; l < s.levels; l++) for (unsigned y = 0; y < s.layers; y++) {
         VkBufferImageCopy c = {.bufferOffset = o, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, y, 1},
             .imageExtent = {MAXV(e->im->w >> l, 1u), MAXV(e->im->h >> l, 1u), 1}};
-        vkCmdCopyImageToBuffer(cb, e->im->img, VK_IMAGE_LAYOUT_GENERAL, e->buffer, 1, &c);
+        vkCmdCopyImageToBuffer(cb, e->im->img, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &c);
         vk_pso_life_external_read(c.imageExtent.width, c.imageExtent.height, "writeback-read");
         o += wb_level_size(e, s, l);
     }
@@ -2025,6 +2118,12 @@ static int wb_land_inner(wb_ent *e, enum wb_land_mode mode, uint64_t limit, uint
        pages are temporarily RW can bypass the handler, including just BEFORE this freshness check. Only writers
        which fault while RO participate in dirty ownership; this is not strict exclusion of arbitrary stores. */
     int fresh = !(settled && !e->tracked) && !wb_cpu_newer(e);
+    if (e->feedback) {
+        /* A page watch is unavailable. Compare under the original registration lock, after
+           the copy fence. Never land from the idle sweep or over an intervening CPU edit. */
+        fresh = wb_feedback_fresh(e, mode);
+        if (!fresh) g_feedback_changed++;
+    }
 #ifdef TOTK_VK_TESTS
     if (settled) nvn_dirty_test_wb_phase(t->mem, NVN_DIRTY_TEST_WB_AFTER_FRESHNESS);
 #endif
@@ -2038,7 +2137,7 @@ static int wb_land_inner(wb_ent *e, enum wb_land_mode mode, uint64_t limit, uint
         uint64_t end = l + 1 < s.levels ? nvn_tex_level_offset(&t->d, l + 1) : t->L.layer_size;
         uint64_t n = mode == WB_IDLE ? span : end - level - e->land_pos;
         size_t pitch = (size_t)((MAXV(e->im->w >> l, 1u) + s.bw - 1) / s.bw) * s.bpb;
-        if (nvn_swizzle_span(&t->d, l, e->land_layer, e->bytes + e->land_src, pitch, (void *)t->mem, e->land_pos, n)) { ok = 0; break; }
+        if (nvn_swizzle_span(&t->d, l, e->land_layer, e->staging.bytes + e->land_src, pitch, (void *)t->mem, e->land_pos, n)) { ok = 0; break; }
         e->land_pos += n; if (advanced) *advanced += n;
         if (e->land_pos == end - level) {
             e->land_pos = 0; e->land_src += wb_level_size(e, s, l);
@@ -2058,7 +2157,8 @@ static int wb_land_inner(wb_ent *e, enum wb_land_mode mode, uint64_t limit, uint
     if (settled) {
         g_set_done++; g_set_bytes += t->L.size; g_set_invalidate += mode == WB_INVALIDATE || mode == WB_INVALIDATE_TRY;
         if (e->fresh_invalidate) { g_set_fresh++; g_set_fresh_bytes += t->L.size; }
-        wb_history *h = wb_history_landed(e); wb_detail(e, h, mode);
+        if (e->feedback) g_feedback_landed++;
+        else { wb_history *h = wb_history_landed(e); wb_detail(e, h, mode); }
     }
     else {
         g_wb_done++; g_wb_bytes += t->L.size; HK_ADD(wb, 1); HK_ADD(wb_bytes, t->L.size);
@@ -2080,18 +2180,34 @@ void vk_wb_record(void) {
     pthread_mutex_lock(&g_tex_mu);
     for (int i = 0; i < g_nwb; ) {
         wb_ent *e = &g_wb[i];
+        if (!e->cancelled && e->feedback) {
+            /* Stage after the producer in this same submission. The CPU consumer will wait
+               for that ticket only. Keep a bounded lifetime even if the lens closes. */
+            if (sub - e->sub > WB_FEEDBACK_MAX_AGE) {
+                int before = g_nwb; g_feedback_expired++; wb_cancel_locked(i);
+                if (before == g_nwb) i++;
+                continue;
+            }
+            if (!e->fence) {
+                if (!wb_copy(e)) { g_feedback_failed++; wb_ent_drop_locked(i); continue; }
+                g_set_copies++; g_feedback_staged++;
+            }
+            i++; continue;
+        }
         /* CPU ownership cancels immediately, not at the learned deadline. The fault has already disarmed the
            whole watch; only in-flight staging may remain until its fence. Learning itself retains no protection. */
         if (cpu_disarm_on() && !e->cancelled && (wb_cpu_newer(e) || !e->tracked)) {
             wb_cpu_detail(e, e->tracked ? "cpu-newer-record" : "untracked");
-            g_set_skip_cpu++; g_wb_skip_cpu++;
+            if (e->tracked) { g_set_skip_cpu++; g_wb_skip_cpu++; }
+            else g_wb_no_watch++;
             int before = g_nwb; wb_cancel_locked(i); if (before == g_nwb) i++;
             continue;
         }
         if (e->cancelled || e->fence || sub - e->sub < e->quiet || !mtl_wait(e->producer, 0)) { i++; continue; }
         if (wb_cpu_newer(e) || !e->tracked) {
             wb_cpu_detail(e, e->tracked ? "cpu-newer-stage" : "untracked");
-            g_set_skip_cpu++; wb_ent_drop_locked(i); continue;
+            if (e->tracked) g_set_skip_cpu++; else g_wb_no_watch++;
+            wb_ent_drop_locked(i); continue;
         }
         if (wb_copy(e)) { g_set_copies++; wb_tile_event(e->tile_version, "staged", 0, 1); }
         i++;
@@ -2109,7 +2225,9 @@ static void wb_sweep_locked(void) {
             yielded = 1; i = (i + 1) % g_nwb; break;
         }
         wb_ent *e = &g_wb[i];
-        if (!e->fence || !mtl_wait(e->fence, 0)) { i = (i + 1) % g_nwb; scans++; continue; }
+        if ((e->feedback && !e->cancelled) || !e->fence || !mtl_wait(e->fence, 0)) {
+            i = (i + 1) % g_nwb; scans++; continue;
+        }
         uint64_t advanced = 0;
         int result = e->cancelled ? 0 : wb_land(e, WB_IDLE, (WB_SWEEP_BYTES - bytes) & ~UINT64_C(511), &advanced);
         bytes += advanced; chunks += advanced != 0;
@@ -2123,6 +2241,7 @@ static void wb_sweep_locked(void) {
 }
 static void wb_age_locked(void) {
     uint64_t sub = vk_submit_serial();
+    wb_feedback_trim(sub);
     for (int i = 0; i < g_nwb; )
         if (!settled_on() && !g_wb[i].fence && sub - g_wb[i].sub > 3000) {
             wb_tile_event(g_wb[i].tile_version, "aged-sync-only", 0, 0); wb_ent_drop_locked(i); g_wb_aged++;
@@ -2190,19 +2309,24 @@ static void wb_diag_report(void) {
 void vk_wb_stats(void) {
     wb_diag_report(); /* called every 300 presents, including the settledwb-off control */
     if (!settled_on()) return;
-    static uint64_t previous[6], previous_frame, previous_faults, previous_dirty;
+    static uint64_t previous[7], previous_frame, previous_faults, previous_dirty;
     pthread_mutex_lock(&g_tex_mu);
-    uint64_t now[6] = {g_set_done, g_set_bytes, g_set_skip_cpu, g_set_superseded, g_set_copies, g_set_invalidate};
+    uint64_t now[7] = {g_set_done, g_set_bytes, g_set_skip_cpu, g_set_superseded, g_set_copies, g_set_invalidate, g_wb_no_watch};
     uint64_t faults, preps, dirty, dirty_preps;
     nvn_dirty_wb_stats(&faults, &preps); nvn_dirty_stats(&dirty, &dirty_preps);
     uint64_t frame = &g_frame_pub ? g_frame_pub : 0, frames = frame > previous_frame ? frame - previous_frame : 0;
     if (g_nwb || g_set_staging || memcmp(previous, now, sizeof now)) {
-        LOGV("settled write-back: landed %llu (%.3f MiB), pending %d, skipped %llu (CPU wrote since), superseded %llu, staging %llu bytes, copies %llu, at invalidate %llu, WB faults %llu (%.3f/frame), dirty faults %llu (%.3f/frame)",
+        LOGV("settled write-back: landed %llu (%.3f MiB), pending %d, skipped %llu (CPU change or watch lost), untracked %llu, superseded %llu, staging %llu bytes, copies %llu, at invalidate %llu, WB faults %llu (%.3f/frame), dirty faults %llu (%.3f/frame)",
             (unsigned long long)g_set_done, g_set_bytes / 1048576.0, g_nwb, (unsigned long long)g_set_skip_cpu,
-            (unsigned long long)g_set_superseded, (unsigned long long)g_set_staging, (unsigned long long)g_set_copies,
+            (unsigned long long)g_wb_no_watch, (unsigned long long)g_set_superseded, (unsigned long long)g_set_staging, (unsigned long long)g_set_copies,
             (unsigned long long)g_set_invalidate, (unsigned long long)faults,
             frames ? (double)(faults - previous_faults) / frames : 0,
             (unsigned long long)dirty, frames ? (double)(dirty - previous_dirty) / frames : 0);
+        if (g_feedback_staged || g_feedback_failed)
+            LOGV("camera feedback: staged %llu, landed %llu, changed %llu, expired %llu, failed %llu, allocations %llu",
+                (unsigned long long)g_feedback_staged, (unsigned long long)g_feedback_landed,
+                (unsigned long long)g_feedback_changed, (unsigned long long)g_feedback_expired,
+                (unsigned long long)g_feedback_failed, (unsigned long long)g_feedback_allocations);
         uint64_t memory[5]; wb_memory_locked(memory);
         LOGV("settled write-back memory: records %llu bytes, history %llu bytes/%llu storages, pinned %.3f MiB (WB-only %.3f MiB), staging %llu bytes",
             (unsigned long long)memory[0], (unsigned long long)memory[1], (unsigned long long)memory[4],
@@ -2289,8 +2413,8 @@ static int wb_invalidate_owner(void *arg, int boundary) {
             wb_ent *e = &g_wb[i];
             /* A note at pass begin covers ALL its draws. Do not snapshot an unfinished same-image producer
                merely to meet a latency target. An unrelated already-sealed producer can be serviced between ops. */
-            if (!e->cancelled && wb_overlap(e, address, n) && !e->fence && e->producer > sealed &&
-                e->tracked && !wb_cpu_newer(e)) { pthread_mutex_unlock(&g_tex_mu); return 0; }
+            if (!e->cancelled && wb_consumer_matches(e, address, n) && !e->fence && e->producer > sealed &&
+                (e->tracked || e->feedback) && !wb_cpu_newer(e)) { pthread_mutex_unlock(&g_tex_mu); return 0; }
         }
     }
 
@@ -2298,8 +2422,8 @@ static int wb_invalidate_owner(void *arg, int boundary) {
     uint64_t fresh_before = g_set_fresh, fresh_bytes_before = g_set_fresh_bytes;
     for (int i = 0; i < g_nwb; i++) {
         wb_ent *e = &g_wb[i];
-        if (e->cancelled || !wb_overlap(e, address, n)) continue;
-        e->fresh_invalidate = !full && vk_submit_serial() - e->sub < settled_subs();
+        if (e->cancelled || !wb_consumer_matches(e, address, n)) continue;
+        e->fresh_invalidate = !full && !e->feedback && vk_submit_serial() - e->sub < settled_subs();
         if (totk_texcopy_match(&e->t))
             totk_texcopy_log(vk_submit_serial(), "phase=res event=invalidate-select ser=%llu mem=%p image=%#llx producer_sub=%llu",
                 (unsigned long long)e->t.serial, (void *)e->t.mem, (unsigned long long)(uintptr_t)e->im->img, (unsigned long long)e->sub);
@@ -2307,19 +2431,25 @@ static int wb_invalidate_owner(void *arg, int boundary) {
     }
     wb_landing_publish(list, nl);
     for (int i = 0; i < g_nwb; ) {
-        if (g_wb[i].cancelled || !wb_overlap(&g_wb[i], address, n)) { i++; continue; }
+        if (g_wb[i].cancelled || !wb_consumer_matches(&g_wb[i], address, n)) { i++; continue; }
         wb_lookup_remove(i);
         g_wb[i] = g_wb[--g_nwb]; /* transfer reference/staging ownership after publishing the borrowed ranges */
     }
     uint64_t copy_fence = 0, fresh_wait_ns = 0; int fresh_copy = 0;
     for (int i = 0; i < nl; i++) {
         wb_ent *e = &list[i];
-        if (wb_cpu_newer(e) || (!full && !e->tracked)) {
+        if (wb_cpu_newer(e) || (!full && !e->tracked && !e->feedback)) {
             wb_cpu_detail(e, e->tracked ? "cpu-newer-invalidate" : "untracked");
-            g_wb_skip_cpu++; if (!full) g_set_skip_cpu++; e->cancelled = 1;
+            if (e->tracked) { g_wb_skip_cpu++; if (!full) g_set_skip_cpu++; }
+            else g_wb_no_watch++;
+            e->cancelled = 1;
         } else if (!e->fence) {
             vk_end_rendering_at(VK_PASS_END_CPU_WAIT, 1);
-            if (wb_copy(e)) { if (!full) g_set_copies++; wb_tile_event(e->tile_version, "staged-invalidate", 0, 1); }
+            if (wb_copy(e)) {
+                if (!full) g_set_copies++;
+                if (e->feedback) g_feedback_staged++;
+                wb_tile_event(e->tile_version, "staged-invalidate", 0, 1);
+            } else if (e->feedback) g_feedback_failed++;
         }
         fresh_copy |= e->fresh_invalidate && !e->cancelled;
         if (e->fence > copy_fence) copy_fence = e->fence;
@@ -2329,7 +2459,10 @@ static int wb_invalidate_owner(void *arg, int boundary) {
         /* With settledseal off, omit only OPTIONAL seals for an already-submitted copy. An unsubmitted
            copy still must queue. If future range-reader ownership prevents a nonblocking landing below,
            publish the open stream before taking the blocking token, so the switch cannot create a deadlock. */
-        if (full || seal_on() || copy_fence > mtl_last_fence()) wb_seal(full);
+        /* A staged camera copy already shares the producer ticket. An unrelated open
+           stream needs no extra submission. Always seal a newly recorded copy. */
+        int feedback_only = nl == 1 && list[0].feedback;
+        if (full || (!feedback_only && seal_on()) || copy_fence > mtl_last_fence()) wb_seal(full);
         if (!full) {
             /* The copy follows its producer in stream/queue order. Waiting this exact copy ticket includes that
                producer, not unrelated later work, and requires no full GPU idle even for an age-zero consumer. */
@@ -3465,8 +3598,8 @@ void vk_res_stats(void) {
     vk_res_format_report();
 #endif
     pthread_mutex_lock(&g_tex_mu);
-    if (g_wb_done || g_nwb || g_wb_skip_cpu) LOGV("GPU write-back: %llu renderings written back (%llu MiB), %llu skipped (CPU wrote since), %llu superseded by GPU copies, %llu aged out, %llu unsupported; %d waiting",
-        (unsigned long long)g_wb_done, (unsigned long long)(g_wb_bytes >> 20), (unsigned long long)g_wb_skip_cpu, (unsigned long long)g_wb_superseded, (unsigned long long)g_wb_aged, (unsigned long long)g_wb_skip_fmt, g_nwb);
+    if (g_wb_done || g_nwb || g_wb_skip_cpu || g_wb_no_watch) LOGV("GPU write-back: %llu renderings written back (%llu MiB), %llu skipped (CPU change or watch lost), %llu untracked, %llu superseded by GPU copies, %llu aged out, %llu unsupported; %d waiting",
+        (unsigned long long)g_wb_done, (unsigned long long)(g_wb_bytes >> 20), (unsigned long long)g_wb_skip_cpu, (unsigned long long)g_wb_no_watch, (unsigned long long)g_wb_superseded, (unsigned long long)g_wb_aged, (unsigned long long)g_wb_skip_fmt, g_nwb);
     LOGV("textures: %u live, %llu images made (%llu storage-shared reuses; %llu CPU-pool images the GPU rendered into shared, %llu serials switched to them; %llu compressible format splits, %llu cross-format shares), %llu uploads + %llu re-uploads (%llu MiB); GPU memory %llu MiB in blocks + %llu MiB dedicated",
          g_by_serial.n, (unsigned long long)g_stat_images, (unsigned long long)g_stat_shared_hits, (unsigned long long)g_stat_published, (unsigned long long)g_stat_switched, (unsigned long long)g_stat_compsplit, (unsigned long long)g_stat_xfmt, (unsigned long long)g_stat_uploads, (unsigned long long)g_stat_reuploads,
          (unsigned long long)(g_stat_upload_bytes >> 20), (unsigned long long)(g_mem_block_bytes >> 20), (unsigned long long)(g_mem_dedicated_bytes >> 20));

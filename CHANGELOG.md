@@ -6,6 +6,12 @@
 
 ## 尚未发布
 
+## 0.5.2 · 2026-12-20 · 王国之泪相机识别
+
+- 修复 1.4.3 相机能拍照却看不到目标框和名称的问题（#7）。仅在游戏读取对应的 4×4 识别纹理时写回。若 CPU 已经改写数据或内存池失效，就丢弃旧结果。
+- 相机打开期间共用一个读回缓冲区，关闭后回收。日志分别统计无法跟踪的内存和检测到的变化。
+- 使用新版工具重新构建并覆盖安装《王国之泪》即可，其余五款无需重装。
+
 ## 0.5.1 · 2026-12-20 · 桌面端手机连接
 
 - 在「环境」中可以输入指定手机的无线调试地址，支持中文全角冒号。连接经手机响应确认后才生效。关闭软件或点「恢复原选择」即可结束本次选择。
@@ -112,6 +118,12 @@
 Versions are major.minor.patch. Each names the game versions it can build (see `games.tsv`).
 
 ### Unreleased
+
+### 0.5.2 · 2026-12-20 · Tears of the Kingdom camera recognition
+
+- Fixed missing subject frames and names in the 1.4.3 camera (#7). Write back the small camera targets only on an exact read request. Discard stale results if CPU bytes changed or the pool registration expired.
+- Reuse a single readback buffer while the lens is open and release it after use. Log untracked ranges separately from changes detected by the CPU watch.
+- Rebuild Tears of the Kingdom and install it over the existing app. The other five titles are unchanged.
 
 ### 0.5.1 · 2026-12-20 · Desktop phone connections
 

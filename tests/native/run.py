@@ -13,6 +13,7 @@ for t in [
     "test_sw5_lifetime.py",
     "test_sw5_prewarm.py",
     "test_oot_labels.py",
+    "test_totk_feedback.py",
     "test_mkw_snorm.py",
     "test_pc_bc.py",
     "test_learned.py",
