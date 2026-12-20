@@ -14,29 +14,23 @@ export struct SwipeLook {
   private epoch: number = 0;
   private downTimestamp: number = 0;
   private lastTimestamp: number = 0;
-  private lastClock: number = 0;
   private lastX: number = 0;
   private lastY: number = 0;
-  private releaseTimer: number = -1;
-  private revision: number = 0;
 
   private resetControl(): void {
-    this.revision += 1;
-    if (this.releaseTimer >= 0) clearTimeout(this.releaseTimer);
-    this.releaseTimer = -1;
-    if (this.pointer >= 0) totk.releaseTouchPointer(this.pointer, this.epoch);
+    // A cancelled drag (including a mode change) has no pending motion.
+    if (this.pointer >= 0) totk.cancelTouchPointer(this.pointer, this.epoch);
     this.pointer = -1;
-    this.lastClock = 0;
   }
 
   aboutToDisappear(): void { this.resetControl(); }
 
   private begin(touch: TouchObject, timestamp: number): void {
-    this.pointer = touch.id;
     this.epoch = totk.getTouchInputEpoch();
+    if (this.epoch === 0 || touch.id < 0) return;
+    this.pointer = touch.id;
     this.downTimestamp = timestamp;
     this.lastTimestamp = timestamp;
-    this.lastClock = Date.now();
     this.lastX = touch.x;
     this.lastY = touch.y;
   }
@@ -49,7 +43,6 @@ export struct SwipeLook {
     const h = Math.max(200, this.areaHeight);
     const dx = (touch.x - this.lastX) / h;
     const dy = (this.lastY - touch.y) / h;
-    this.lastClock = Date.now();
     this.lastTimestamp = timestamp;
     this.lastX = touch.x;
     this.lastY = touch.y;
@@ -60,8 +53,12 @@ export struct SwipeLook {
     const timestamp = readTouchTimestamp(event);
     if (!Number.isFinite(timestamp)) return;
     if (event.type === TouchType.Cancel) {
-      if (timestamp >= this.downTimestamp) this.resetControl();
+      if (timestamp >= this.downTimestamp && (event.changedTouches.length === 0 ||
+        event.changedTouches.some((item: TouchObject) => item.id === this.pointer))) this.resetControl();
       return;
+    }
+    if (event.type === TouchType.Down && this.pointer >= 0 && this.epoch !== totk.getTouchInputEpoch()) {
+      this.resetControl();
     }
     event.changedTouches.forEach((touch: TouchObject) => {
       if (event.type === TouchType.Down && this.controlEnabled && this.pointer < 0 &&
@@ -69,7 +66,11 @@ export struct SwipeLook {
         this.begin(touch, timestamp);
       } else if (touch.id === this.pointer && timestamp >= this.downTimestamp) {
         if (event.type === TouchType.Move) this.move(touch, timestamp);
-        else if (event.type === TouchType.Up) this.resetControl();
+        else if (event.type === TouchType.Up) {
+          // A normal lift still delivers the final, already submitted distance.
+          totk.releaseTouchPointer(this.pointer, this.epoch);
+          this.pointer = -1;
+        }
       }
     });
   }

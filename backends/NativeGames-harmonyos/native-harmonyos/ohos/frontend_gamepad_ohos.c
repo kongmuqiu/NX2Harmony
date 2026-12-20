@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,9 @@ enum { SW_A = 0, SW_B, SW_X, SW_Y, SW_LS, SW_RS, SW_L, SW_R, SW_ZL, SW_ZR, SW_PL
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t keys, hat, trig, edges;   /* buttons from button events, from the D-pad axis, from trigger axes; presses since the last read */
 static float axes[4];                     /* lx, ly, rx, ry in -1..1, up positive */
+/* Under mu, only consumed stick events need a dead-zone conversion. */
+static int32_t scaled_axes[4];
+static unsigned dirty_sticks;            /* bit 0: left; bit 1: right */
 static int seen, devices, available = -1; /* available: -1 not tried, 0 no GameControllerKit, 1 monitors registered */
 static char device_name[96];
 static int by_label = 1;
@@ -71,20 +75,27 @@ static float trigger_unit(double v) { return unit(fabs(v), fabs(v) <= 255.5 ? 25
 static void on_axis(const struct GamePad_AxisEvent *e) {
     GamePad_AxisSourceType source;
     if (!e || p_source(e, &source) != GAME_CONTROLLER_SUCCESS) return;
-    double x = get(p_x, e), y = get(p_y, e), z = get(p_z, e), rz = get(p_rz, e), hx = get(p_hat_x, e), hy = get(p_hat_y, e);
-    double brake = get(p_brake, e), gas = get(p_gas, e);
-    static unsigned logged;
-    if ((unsigned)source < 8 && !(logged >> source & 1)) {
-        logged |= 1u << source;
+    /* Keep all raw fields for the first diagnostic. Later events read only the axes used by this source. */
+    static _Atomic unsigned logged;
+    unsigned flag = (unsigned)source < 8 ? 1u << (unsigned)source : 0;
+    int first = flag && !(atomic_load_explicit(&logged, memory_order_relaxed) & flag) &&
+                !(atomic_fetch_or_explicit(&logged, flag, memory_order_relaxed) & flag);
+    int trigger = first || source == LEFT_TRIGGER || source == RIGHT_TRIGGER;
+    int read_z = trigger || source == RIGHT_THUMBSTICK, read_hat = first || source == DPAD;
+    double x = get(p_x, e), y = get(p_y, e);
+    double z = read_z ? get(p_z, e) : 0, rz = read_z ? get(p_rz, e) : 0;
+    double hx = read_hat ? get(p_hat_x, e) : 0, hy = read_hat ? get(p_hat_y, e) : 0;
+    double brake = trigger ? get(p_brake, e) : 0, gas = trigger ? get(p_gas, e) : 0;
+    if (first) {
         fprintf(stderr, "[totk-ohos] controller axis source %d first values: x %.3f y %.3f z %.3f rz %.3f hat %.3f %.3f brake %.3f gas %.3f\n",
                 (int)source, x, y, z, rz, hx, hy, brake, gas);
     }
     pthread_mutex_lock(&mu);
     switch (source) {
-        case LEFT_THUMBSTICK: axes[0] = unit(x, 32767); axes[1] = -unit(y, 32767); break;   /* the kit's down is +y, the Switch's up is + */
+        case LEFT_THUMBSTICK: axes[0] = unit(x, 32767); axes[1] = -unit(y, 32767); dirty_sticks |= 1; break;   /* the kit's down is +y, the Switch's up is + */
         case RIGHT_THUMBSTICK:
             if (z || rz) { x = z; y = rz; }   /* some pads report the right stick on Z / RZ */
-            axes[2] = unit(x, 32767); axes[3] = -unit(y, 32767); break;
+            axes[2] = unit(x, 32767); axes[3] = -unit(y, 32767); dirty_sticks |= 2; break;
         case LEFT_TRIGGER: case RIGHT_TRIGGER: {
             double v = fmax(fmax(fabs(brake), fabs(gas)), fmax(fmax(fabs(z), fabs(rz)), fmax(fabs(x), fabs(y))));
             uint64_t bit = 1ull << (source == LEFT_TRIGGER ? SW_ZL : SW_ZR);
@@ -105,7 +116,12 @@ static void on_axis(const struct GamePad_AxisEvent *e) {
     seen = 1;
     pthread_mutex_unlock(&mu);
 }
-static void clear_locked(void) { keys = hat = trig = edges = 0; memset(axes, 0, sizeof axes); }
+static void clear_locked(void) {
+    keys = hat = trig = edges = 0;
+    memset(axes, 0, sizeof axes);
+    memset(scaled_axes, 0, sizeof scaled_axes);
+    dirty_sticks = 0;
+}
 static void on_device(const struct GameDevice_DeviceEvent *e) {
     GameDevice_StatusChangedType change = OFFLINE;
     if (!e || !p_dev_type || p_dev_type(e, &change) != GAME_CONTROLLER_SUCCESS) return;
@@ -216,10 +232,13 @@ static int32_t stick(float v) {   /* the Android app's stick(): 12 % dead zone, 
 __attribute__((visibility("hidden"))) int ohos_gamepad_read(RuntimeGamepadState *out) {
     pthread_mutex_lock(&mu);
     out->buttons = keys | hat | trig | edges; edges = 0;
-    out->lx = stick(axes[0]); out->ly = stick(axes[1]); out->rx = stick(axes[2]); out->ry = stick(axes[3]);
+    if (dirty_sticks & 1) { scaled_axes[0] = stick(axes[0]); scaled_axes[1] = stick(axes[1]); }
+    if (dirty_sticks & 2) { scaled_axes[2] = stick(axes[2]); scaled_axes[3] = stick(axes[3]); }
+    dirty_sticks = 0;
+    out->lx = scaled_axes[0]; out->ly = scaled_axes[1]; out->rx = scaled_axes[2]; out->ry = scaled_axes[3];
     out->connected = seen;
     pthread_mutex_unlock(&mu);
-    return seen;
+    return out->connected;   /* the same snapshot, even if an input callback has since changed seen */
 }
 __attribute__((visibility("hidden"))) void ohos_gamepad_clear(void) { pthread_mutex_lock(&mu); clear_locked(); pthread_mutex_unlock(&mu); }
 /* A controller key the kit has no monitor for, from the game page (Select / View: Minus). */

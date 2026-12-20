@@ -44,6 +44,9 @@ export struct ControlButton {
     if (event.type === TouchType.Cancel) {
       this.held = this.held.filter((touch: HeldTouch) => {
         if (timestamp < touch.downTimestamp) return true;
+        // A pointer-specific cancellation must leave the other fingers holding this button down.
+        if (event.changedTouches.length > 0 &&
+          !event.changedTouches.some((item: TouchObject) => item.id === touch.id)) return true;
         totk.cancelTouchPointer(touch.id, touch.epoch);
         return false;
       });
@@ -52,8 +55,10 @@ export struct ControlButton {
     }
     event.changedTouches.forEach((touch: TouchObject) => {
       if (event.type === TouchType.Down && this.controlEnabled && this.padMask !== 0) {
-        if (this.held.some((item: HeldTouch) => item.id === touch.id)) return;
         const epoch = totk.getTouchInputEpoch();
+        if (epoch === 0 || touch.id < 0) return;
+        this.held = this.held.filter((item: HeldTouch) => item.epoch === epoch);
+        if (this.held.some((item: HeldTouch) => item.id === touch.id)) return;
         if (totk.setTouchButton(touch.id, this.padMask, true, epoch)) {
           this.held.push({ id: touch.id, epoch: epoch, downTimestamp: timestamp });
         }
@@ -71,7 +76,19 @@ export struct ControlButton {
 
   @Builder
   private face() {
-    if (this.glyph.length === 0) {
+    if (this.glyph.length === 0 && this.buttonWidth === 0 && this.label.indexOf(' ') > 0) {
+      Column({ space: 0 }) {
+        Text(this.label.split(' ')[0])
+          .fontSize(this.buttonSize * 0.31)
+          .fontWeight(FontWeight.Bolder)
+          .fontColor(this.controlEnabled ? '#FFFFFF' : '#8797AB')
+          .maxLines(1)
+        Text(this.label.split(' ')[1])
+          .fontSize(this.buttonSize >= 42 ? 10 : 9)
+          .fontColor(this.controlEnabled ? '#F0F5FF' : '#8797AB')
+          .maxLines(1)
+      }.hitTestBehavior(HitTestMode.None)
+    } else if (this.glyph.length === 0) {
       Text(this.label)
         .fontSize(this.label.length > 2 ? 12 : this.buttonSize * 0.34)
         .fontWeight(FontWeight.Bolder)

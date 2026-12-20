@@ -2051,8 +2051,34 @@ static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) {
    BindVertexAttribState 1+n words, BindVertexStreamState 16+n words, BindVertexBuffer 6 words each (address + limit). */
 static void hw_fix(cmd_t *o, size_t bytes) { o->hw_used += bytes; o->hw_used -= o->last_rec; o->last_rec = bytes; }
 static int reclog_limit(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_RECLOG"); v = e ? atoi(e) : 0; } return v; }
+#if defined(TOTK_GAME_SW5) && defined(TOTK_OHOS)
+/* This title repeatedly fills the same private command region without polling
+ * free space. The host recorder grows independently, so it must still notify
+ * the title's allocator when its finite region has been consumed. Never enter
+ * a callback from inside a recording, from a callback or under the copy lock. */
+static void sw5_regrant(cmd_t *o, uintptr_t base, size_t size);
+static void sw5_next_region(NVNcommandBuffer *c, cmd_t *o) {
+    static _Thread_local int requesting;
+    if (requesting || o->recording || !o->cb) return;
+    int cmd = o->game_size && o->hw_used >= o->game_size;
+    int control = o->ctl && o->ctl_size >= 64 && o->ctl_used > o->ctl_size - 64;
+    if (!cmd && !control) return;
+    requesting = 1;
+    if (cmd) {
+        o->cb(c, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, 256, o->cb_data);
+        if (o->hw_used == 0 && o->cmd_base && o->game_size)
+            sw5_regrant(o, o->cmd_base, o->game_size);
+    }
+    if (control && o->cb && o->ctl && o->ctl_size >= 64 && o->ctl_used > o->ctl_size - 64)
+        o->cb(c, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY, 64, o->cb_data);
+    requesting = 0;
+}
+#endif
 NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
+#if defined(TOTK_GAME_SW5) && defined(TOTK_OHOS)
+    sw5_next_region(c, o);
+#endif
     if (o->recording) { LOG("【红】BeginRecording 重入"); seg_release_calls(o); }
     o->recording = 1; o->cur = o->seg;   /* the previous recording was copied at EndRecording */
 #ifdef GAME_BOTW
@@ -2099,7 +2125,12 @@ static pthread_mutex_t g_copy_mu = PTHREAD_MUTEX_INITIALIZER;
    TOTK_NVN_CALL_NOCOPY marker still names it (dropped once that recording's EndRecording copied the body, or the
    recording was abandoned). The memory goes with the last reference; the handle itself dies at its release as before. */
 #ifdef GAME_NVN53
-typedef struct { uint64_t magic; _Atomic uint64_t used_at; uint64_t made_at; uint32_t body_bytes, last_size; _Atomic uint32_t used; _Atomic uint32_t refs; } copy_prefix;   // used: called or submitted at least once (NVN 53 lifetime, release_copies)
+typedef struct { uint64_t magic; _Atomic uint64_t used_at; uint64_t made_at; uint32_t body_bytes, last_size; _Atomic uint32_t used; _Atomic uint32_t refs;
+#if defined(TOTK_GAME_SW5) && defined(TOTK_OHOS)
+    const cmd_t *sw5_owner;
+    uintptr_t sw5_start;
+#endif
+} copy_prefix;   // used: called or submitted at least once (NVN 53 lifetime, release_copies)
 #elif defined(TOTK_GAME_MKW)
 /* serial: one per copy made (flatten_recording, a1_copy_clone). P6 A1 logs a submission's handles with their serials and
    checks them when the translation thread applies it: a handle whose memory went to another copy in between shows there
@@ -2188,6 +2219,10 @@ static uint8_t *flatten_recording(const uint8_t *p0) {
     copy_prefix *c = (copy_prefix *)out; c->magic = COPY_MAGIC; c->used_at = 0; c->made_at = g_submits; atomic_init(&c->refs, 1);
 #ifdef GAME_NVN53
     c->used = 0;
+#if defined(TOTK_GAME_SW5) && defined(TOTK_OHOS)
+    c->sw5_owner = NULL;
+    c->sw5_start = 0;
+#endif
 #endif
 #if defined(TOTK_GAME_MKW)
     c->serial = atomic_fetch_add_explicit(&g_copy_serial, 1, memory_order_relaxed) + 1; atomic_init(&c->a1_last, 0);
@@ -2197,6 +2232,16 @@ static uint8_t *flatten_recording(const uint8_t *p0) {
     c->last_size = c->body_bytes ? last_size : 0;
     g_copy_bytes += malloc_size(out); return out + sizeof(copy_prefix);
 }
+#if defined(TOTK_GAME_SW5) && defined(TOTK_OHOS)
+/* Only a single use, followed by synchronous completion, can retire early.
+ * A second use, including a nested call, permanently opts this copy out. */
+enum { SW5_NEW, SW5_TOUCHED, SW5_REPLAYED, SW5_SHARED };
+static void sw5_touch(copy_prefix *c) {
+    uint32_t prev = SW5_NEW;
+    if (!atomic_compare_exchange_strong(&c->used, &prev, SW5_TOUCHED))
+        atomic_store(&c->used, SW5_SHARED);
+}
+#endif
 /* Track handle use for diagnostics; lifetime depends on control-memory reuse, never elapsed frames. */
 static void copy_touch(NVNcommandHandle h, uint64_t now) {
     copy_prefix *c = copy_of(h);
@@ -2208,7 +2253,9 @@ static void copy_touch(NVNcommandHandle h, uint64_t now) {
         die("command handle %#llx is not a live recording (freed or never recorded)", (unsigned long long)h);
     }
     c->used_at = now;
-#ifdef GAME_NVN53
+#if defined(TOTK_GAME_SW5) && defined(TOTK_OHOS)
+    sw5_touch(c);
+#elif defined(GAME_NVN53)
     c->used = 1;
 #endif
 }
@@ -2343,6 +2390,37 @@ static void copy_drop(copy_bucket *b, uint32_t i, int by_token) {   /* g_copy_mu
     if (by_token) g_copy_drop_token++; else g_copy_drop_readd++;
     if (!b->n && !b->empty) { b->empty = 1; g_cbk_empty++; }
 }
+#if defined(TOTK_GAME_SW5) && defined(TOTK_OHOS)
+/* This is narrower than retiring all copies on AddCommandMemory. The SDK
+ * may share storage across independent recorders, and a control handle can
+ * be consumed later. Only reclaim a command in storage the same allocator
+ * just handed back to this recorder after a full region. Preserve unsubmitted,
+ * queued, inline-referenced and raw-pointer handles. No frame-age heuristic. */
+static void sw5_regrant(cmd_t *o, uintptr_t base, size_t size) {
+    if (!base || !size || async_replay()) return;
+    pthread_mutex_lock(&g_copy_mu);
+    for (size_t k = 0; k < g_cbk_cap; k++) {
+        copy_bucket *b = &g_cbk[k];
+        for (uint32_t i = 0; i < b->n;) {
+            cmd_copy *c = &b->v[i];
+            copy_prefix *pf = (copy_prefix *)c->copy - 1;
+            if (c->ctl_lo && c->token && pf->sw5_owner == o &&
+                pf->sw5_start >= base && pf->sw5_start - base < size &&
+                atomic_load_explicit(&pf->used, memory_order_acquire) == SW5_REPLAYED &&
+                atomic_load_explicit(&pf->refs, memory_order_acquire) == 1) {
+                copy_drop(b, i, 0);
+            } else i++;
+        }
+    }
+    pthread_mutex_unlock(&g_copy_mu);
+}
+static void sw5_replayed(int n, const NVNcommandHandle *h) {
+    if (async_replay() || n != 1) return;
+    copy_prefix *pf = copy_of(h[0]);
+    uint32_t expected = SW5_TOUCHED;
+    atomic_compare_exchange_strong(&pf->used, &expected, SW5_REPLAYED);
+}
+#endif
 static void release_copies(uintptr_t lo, uintptr_t hi) {
     if (hi <= lo) return;
 #if defined(TOTK_GAME_MKW)
@@ -2467,6 +2545,13 @@ NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
     uintptr_t hi = o->ctl ? lo + 1 : 0;
     int token = o->ctl && o->ctl_used + 64 <= o->ctl_size && copy_token_on();   /* only inside the control memory the game gave */
 #endif
+#if defined(TOTK_GAME_SW5) && defined(TOTK_OHOS)
+    if (lo && token && o->cmd_base && o->hw_start < o->game_size && o->hw_start <= UINTPTR_MAX - o->cmd_base) {
+        copy_prefix *pf = (copy_prefix *)copy - 1;
+        pf->sw5_owner = o;
+        pf->sw5_start = o->cmd_base + o->hw_start;
+    }
+#endif
     o->ctl_used += 64;
     if (token) copy_token_write(lo, copy);
 #if defined(TOTK_GAME_MKW)
@@ -2482,7 +2567,7 @@ NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
       if (b->n == b->cap) { b->cap = b->cap ? b->cap * 2 : 8; b->v = realloc(b->v, b->cap * sizeof *b->v); if (!b->v) die("command copy table"); }
       b->v[b->n++] = (cmd_copy){lo, hi, copy, 0, (uint32_t)token}; g_ncopies++; }
     { static uint64_t made; if (++made % 20000 == 0)
-        LOG("[cmd] recording copies: %llu made, %zu live, %.1f MiB, submit %llu; released %llu at a re-added control memory, %llu whose mark there was gone (%llu unmapped); index %zu buckets (%zu empty) of %zu, compacted %llu times; TOTK_NVN_CALL_NOCOPY markers %llu, %.1f MiB not copied at the call",
+        LOG("[cmd] recording copies: %llu made, %zu live, %.1f MiB, submit %llu; released %llu on memory reuse, %llu whose mark there was gone (%llu unmapped); index %zu buckets (%zu empty) of %zu, compacted %llu times; TOTK_NVN_CALL_NOCOPY markers %llu, %.1f MiB not copied at the call",
             (unsigned long long)made, g_ncopies, g_copy_bytes / 1048576.0, (unsigned long long)g_submits, (unsigned long long)g_copy_drop_readd, (unsigned long long)g_copy_drop_token, (unsigned long long)g_copy_mark_faults,
             g_cbk_used, g_cbk_empty, g_cbk_cap, (unsigned long long)g_cbk_compactions,
             (unsigned long long)atomic_load_explicit(&g_call_markers, memory_order_relaxed), atomic_load_explicit(&g_call_marker_bytes, memory_order_relaxed) / 1048576.0); }
@@ -4017,6 +4102,9 @@ static int lq_run(lq_item *it) {
     za_fence_submitted(it->n, (const NVNcommandHandle *)(it->a1_oh ? it->a1_oh : it->h));   /* P6 A1: the game's handles, not a submission's own copies */
 #else
     za_fence_submitted(it->n, (const NVNcommandHandle *)it->h);
+#if defined(TOTK_GAME_SW5) && defined(TOTK_OHOS)
+    sw5_replayed(it->n, (const NVNcommandHandle *)it->h);
+#endif
 #endif
 #endif
     return 1;
@@ -5598,6 +5686,9 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
 #endif
 #if defined(GAME_NVN_EXT) || defined(GAME_NS2_EPD)
         za_fence_submitted(n, h);
+#if defined(TOTK_GAME_SW5) && defined(TOTK_OHOS)
+        sw5_replayed(n, h);
+#endif
 #endif
     }
     totk_tl(TL_SUB_OUT, 0, 0);

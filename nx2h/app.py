@@ -596,7 +596,7 @@ class MainWindow(QMainWindow):
         self.navs = {}
         nh = QHBoxLayout()
         nh.setSpacing(6)
-        for key, text in (("library", "游戏库"), ("build", "构建"), ("setup", "环境")):
+        for key, text in (("library", "游戏库"), ("build", "构建"), ("shaders", "着色器"), ("setup", "环境")):
             b = QPushButton(text)
             b.setObjectName("nav")
             b.setCheckable(True)
@@ -620,6 +620,7 @@ class MainWindow(QMainWindow):
         self.pages = {}
         self._library_page()
         self._build_page()
+        self._shader_page()
         self._setup_page()
         self.show_page("library")
         geo = config.local().get("window")
@@ -661,6 +662,7 @@ class MainWindow(QMainWindow):
                 e.ignore()
                 return
             self.runner.stop()
+        self.shader_closed = True
         config.save_local(window=bytes(self.saveGeometry().toBase64()).decode())
         e.accept()
 
@@ -1031,6 +1033,186 @@ class MainWindow(QMainWindow):
     def fix_mark(self, st: str, name: str):
         text, kind = self.FIX_MARKS[st]
         return (self.START_MARKS.get(st, text) if self.verb_of(name) == "启动" else text), kind
+
+    def _shader_page(self):
+        from .shader_store import History
+        self.shader_history = History()
+        self.shader_snapshot = None
+        self.shader_busy = False
+        self.shader_closed = False
+        sc, v = page()
+        v.addWidget(label("着色器检查", "h1"))
+        v.addWidget(label("比较游戏运行时记录的着色器请求、同版本的追加表和手机上的编译结果。"
+                          "只读取文件名、大小和时间，不读取请求内容，不向外发送数据。", "sub", True))
+        h = QHBoxLayout()
+        self.shader_scan = QPushButton("检查手机")
+        self.shader_scan.setObjectName("primary")
+        self.shader_scan.clicked.connect(self.check_shaders)
+        self.shader_save = QPushButton("记住本次结果")
+        self.shader_save.setToolTip("下次检查时，对照这台手机上同一版本、同一安装包的请求记录")
+        self.shader_save.clicked.connect(self.save_shader_history)
+        self.shader_export = QPushButton("导出汇总")
+        self.shader_export.clicked.connect(self.export_shader_summary)
+        self.shader_forget = QPushButton("清除本机记录")
+        self.shader_forget.clicked.connect(self.clear_shader_history)
+        for w in (self.shader_scan, self.shader_save, self.shader_export):
+            h.addWidget(w)
+        h.addStretch(1)
+        h.addWidget(self.shader_forget)
+        v.addLayout(h)
+        self.shader_status = label("连接一台已授权的手机，点击“检查手机”。", "sub", True)
+        self.shader_status.setTextFormat(Qt.PlainText)
+        v.addWidget(self.shader_status)
+        self.shader_metrics = label("本次检查", "h2", True)
+        v.addWidget(self.shader_metrics)
+        box, self.shader_rows = card()
+        v.addWidget(box)
+        self.shader_rows.addWidget(row(None, "尚未检查", "此处会列出每个项目的有效请求、待核对项和新增数量。", last=True))
+        v.addWidget(label("“待核对”表示未在追加表或手机上的成对文件中找到。内置着色器包可能已覆盖其中一部分。"
+                          "没有同版本追加表时只显示请求数。", "muted", True))
+        v.addWidget(label("“记住本次结果”只在这台电脑保存去标识后的对照记录。导出文件包含统计数量、版本和时间，"
+                          "不包含设备标识、安装包名、文件名或游戏数据。", "muted", True))
+        v.addStretch(1)
+        self.pages["shaders"] = sc
+        self.stack.addWidget(sc)
+        self._shader_actions()
+
+    def _shader_actions(self):
+        snap = self.shader_snapshot
+        self.shader_scan.setEnabled(not self.shader_busy)
+        self.shader_forget.setEnabled(not self.shader_busy and self.shader_history.path.exists())
+        self.shader_save.setEnabled(bool(not self.shader_busy and snap and any(x.readable and not x.empty for x in snap.entries)))
+        self.shader_export.setEnabled(bool(not self.shader_busy and snap))
+
+    def check_shaders(self):
+        from .shader_review import scan
+        from .shader_store import StoreError
+        if self.shader_busy or self.shader_closed:
+            return
+        if self.fixing or self.runner.running():
+            self.shader_status.setText("请等构建或环境安装完成后再检查。")
+            return
+        self.shader_busy = True
+        self.shader_snapshot = None
+        self._shader_actions()
+        self.shader_status.setText("正在读取手机上的请求清单并检查本机记录…")
+        clear(self.shader_rows)
+        self.shader_rows.addWidget(row("run", "正在检查", "保持手机连接即可，无需启动游戏。", last=True))
+        self.shader_metrics.setText("本次检查")
+        history = self.shader_history
+
+        def read():
+            snap = scan()
+            try:
+                compared = history.compare(snap)
+            except StoreError:
+                compared = None
+            return snap, compared
+
+        run_bg(read, self._show_shader_scan)
+
+    def _show_shader_scan(self, result):
+        from .shader_review import ScanError
+        if self.shader_closed:
+            return
+        self.shader_busy = False
+        clear(self.shader_rows)
+        if isinstance(result, Exception):
+            self.shader_snapshot = None
+            msg = str(result) if isinstance(result, ScanError) else "检查失败，请检查手机连接和本机工具。"
+            self.shader_rows.addWidget(row("bad", "没有得到完整结果", "已保留原来的本机记录。", last=True))
+            self.shader_status.setText(msg)
+            self._shader_actions()
+            return
+        snap, compared = result
+        self.shader_snapshot = snap
+        totals = snap.summary()["totals"]
+        text = f'可读 {totals["readable_games"]}/{len(snap.entries)} 款'
+        if totals["requests"] is not None:
+            text += f'    有效请求 {totals["requests"]:,}'
+        if totals["candidates"] is not None:
+            text += f'    有对照表的 {totals["games_compared"]} 款待核对 {totals["candidates"]:,}'
+        self.shader_metrics.setText(text)
+        note = "本机对照记录不可读，仅显示本次结果。" if compared is None else (
+            f"已与本机记录比较 {compared} 款。" if compared else "尚无匹配的本机记录。")
+        self.shader_status.setText(snap.checked_at.replace("T", " ") + "    " + note)
+        for i, item in enumerate(snap.entries):
+            r = item.summary()
+            title = r["name"] + "  ·  " + r["version"]
+            detail = r["note"]
+            state, badge_text, kind = "", "未读取", ""
+            if item.readable:
+                parts = [f'请求 {r["requests"]:,}']
+                if r["listed"] is not None:
+                    parts.append(f'追加表匹配 {r["listed"]:,}')
+                parts.append(f'本机文件成对 {r["loose_pairs"]:,}')
+                if r["newer_candidates"] is not None:
+                    parts.append(f'晚于着色器包 {r["newer_candidates"]:,}')
+                if item.compared is not None:
+                    parts.append(f"新增 {item.compared:,}，变化 {item.changed:,}")
+                if item.empty:
+                    parts.append(f"空文件 {item.empty:,}，暂不记入对照")
+                if item.seed_changed:
+                    parts.append("着色器包已变化")
+                detail = "  ·  ".join(parts)
+                if item.state != "ok":
+                    detail += "\n" + item.message
+                n = r["candidates"]
+                state = "ok" if n == 0 else "run"
+                badge_text = "仅统计" if n is None else (f"待核对 {n:,}" if n else "暂无待核对项")
+                kind = "opt" if n is None else ("warn" if n else "ok")
+            elif item.state != "absent":
+                state, badge_text, kind = "bad", "需检查", "bad"
+            badge_widget = label(badge_text, "badge")
+            badge_widget.setProperty("kind", kind)
+            self.shader_rows.addWidget(row(state, title, detail, right=badge_widget, last=i == len(snap.entries)-1))
+        self._shader_actions()
+
+    def save_shader_history(self):
+        from .shader_store import StoreError
+        if self.shader_busy or self.shader_snapshot is None:
+            return
+        try:
+            n = self.shader_history.save(self.shader_snapshot)
+        except StoreError as exc:
+            self.shader_status.setText(str(exc))
+        else:
+            self.shader_status.setText(f"已保存 {n} 款的本机记录。下次检查时会比较新增和变化的请求。")
+        self._shader_actions()
+
+    def clear_shader_history(self):
+        from .shader_store import StoreError
+        if self.shader_busy:
+            return
+        if QMessageBox.question(self, "清除本机记录", "清除这台电脑上所有设备的着色器对照记录？手机数据和已导出的文件都会保留。",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            n = self.shader_history.clear()
+        except StoreError as exc:
+            self.shader_status.setText(str(exc))
+        else:
+            self.shader_snapshot = None
+            clear(self.shader_rows)
+            self.shader_rows.addWidget(row(None, "已清除本机记录", "重新检查手机以查看当前数量。", last=True))
+            self.shader_metrics.setText("本次检查")
+            self.shader_status.setText(f"已清除 {n} 条本机对照记录。")
+        self._shader_actions()
+
+    def export_shader_summary(self):
+        from .shader_store import StoreError, export_summary
+        if self.shader_busy or self.shader_snapshot is None:
+            return
+        filename, _ = QFileDialog.getSaveFileName(self, "保存着色器检查汇总", "着色器检查.json", "JSON 文件 (*.json)")
+        if not filename:
+            return
+        try:
+            export_summary(Path(filename), self.shader_snapshot)
+        except (StoreError, OSError):
+            self.shader_status.setText("无法保存汇总，请检查目标文件和可用空间。")
+        else:
+            self.shader_status.setText("已导出本次检查的统计汇总。")
+
 
     def _setup_page(self):
         sc, v = page()

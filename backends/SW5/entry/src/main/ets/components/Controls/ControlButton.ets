@@ -44,6 +44,9 @@ export struct ControlButton {
     if (event.type === TouchType.Cancel) {
       this.held = this.held.filter((touch: HeldTouch) => {
         if (timestamp < touch.downTimestamp) return true;
+        // A pointer-specific cancellation must leave the other fingers holding this button down.
+        if (event.changedTouches.length > 0 &&
+          !event.changedTouches.some((item: TouchObject) => item.id === touch.id)) return true;
         totk.cancelTouchPointer(touch.id, touch.epoch);
         return false;
       });
@@ -52,8 +55,10 @@ export struct ControlButton {
     }
     event.changedTouches.forEach((touch: TouchObject) => {
       if (event.type === TouchType.Down && this.controlEnabled && this.padMask !== 0) {
-        if (this.held.some((item: HeldTouch) => item.id === touch.id)) return;
         const epoch = totk.getTouchInputEpoch();
+        if (epoch === 0 || touch.id < 0) return;
+        this.held = this.held.filter((item: HeldTouch) => item.epoch === epoch);
+        if (this.held.some((item: HeldTouch) => item.id === touch.id)) return;
         if (totk.setTouchButton(touch.id, this.padMask, true, epoch)) {
           this.held.push({ id: touch.id, epoch: epoch, downTimestamp: timestamp });
         }

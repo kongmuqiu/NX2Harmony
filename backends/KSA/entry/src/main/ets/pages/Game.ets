@@ -15,6 +15,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { PhoneControls } from '../components/Controls/PhoneControls';
 import { TotkSettings } from '../components/Settings/SettingsModel';
+import { SaveStore } from '../components/Saves/SaveStore';
 import { SettingsPanel } from '../components/Settings/SettingsPanel';
 import { LoadingOverlay, BootTracker, FRAMES_TO_SHOW } from '../components/Loading/LoadingOverlay';
 import { GameMenu } from '../components/Menu/GameMenu';
@@ -58,6 +59,16 @@ struct Game {
   private surface: TotkSurface = new TotkSurface();
   private poll: number = -1;
   private bootPoll: number = -1;
+  private pageAlive: boolean = false;
+  private pageGeneration: number = 0;
+  private selectHeld: boolean = false;
+  @State startFailure: string = '';
+  @State controlsForeground: boolean = true;
+  @State resetVersion: number = 0;
+  private pollEpoch: number = 0;  // reject callbacks queued before a hide
+  private sceneEpoch: number = 0;  // scene setup may finish while hidden, but never after disposal
+  private sceneReady: boolean = false;
+  private devicePending: boolean = false;
   private devicePoll: number = -1;
   private deviceFails: number = 0;   // failed device-state queries in a row
   private controllers: number = 0;
@@ -70,6 +81,8 @@ struct Game {
   @State menuOpen: boolean = false;
   @State touchMode: string = 'auto';   // auto: hidden while a controller is connected; show; hide
   @State settings: TotkSettings = new TotkSettings();
+  // Only the panel edits this draft. A layout change must never save cancelled edits.
+  @State settingsDraft: TotkSettings = new TotkSettings();
   @State touchShown: boolean = true;
   @State textAsk: TextRequest | undefined = undefined;
   @State textValue: string = '';
@@ -85,14 +98,22 @@ struct Game {
 
   // Settings apply at the next start: save them (env.txt) and restart the app straight back into this page.
   private applySettings(): void {
+    let saved = false;
     const context = this.context();
     try {
-      this.settings.save(context.filesDir, screenLongSide(), screenShortSide());
+      this.settingsDraft.save(context.filesDir, screenLongSide(), screenShortSide());
+      saved = true;
       const want: Want = { bundleName: context.abilityInfo.bundleName, abilityName: context.abilityInfo.name,
         parameters: { 'view': 'game' } };
       context.getApplicationContext().restartApp(want);
     } catch (e) {
       hilog.error(0x4D47, 'NGGame', 'apply settings: %{public}s', String(e));
+      try {
+        this.getUIContext().getPromptAction().showToast({ message: saved ?
+          '设置已保存，但未能重启。请手动重新打开应用。' : '设置保存失败，请检查可用空间后重试。' });
+      } catch (toastError) {
+        // Keep the draft visible even if the notification service is unavailable.
+      }
     }
   }
 
@@ -114,18 +135,25 @@ struct Game {
   }
 
   private updateTouch(): void {
-    this.touchShown = this.touchMode === 'show' ||
+    const shown = this.touchMode === 'show' ||
       (this.touchMode === 'auto' && (this.controllers === 0 || this.settings.get('touch_controls') === 'always'));
+    if (shown !== this.touchShown) this.touchShown = shown;
   }
 
   // Once a second: the on-screen controls hide while a controller is connected (touchMode auto).
   private checkControllers(): void {
     const status: GamepadStatus = totk.gamepadStatus();
     const n = Math.max(0, status.count);
-    if (n > 0 && this.controllers === 0) {
-      this.getUIContext().getPromptAction().showToast({ message: '已连接手柄' + (status.name.length > 0 ? '：' + status.name : '') });
-    } else if (n === 0 && this.controllers > 0) {
-      this.getUIContext().getPromptAction().showToast({ message: '手柄已断开' });
+    if (n === this.controllers) return;
+    try {
+      if (n > 0 && this.controllers === 0) {
+        this.getUIContext().getPromptAction().showToast({ message: '已连接手柄' + (status.name.length > 0 ? '：' + status.name : '') });
+      } else if (n === 0 && this.controllers > 0) {
+        this.getUIContext().getPromptAction().showToast({ message: '手柄已断开' });
+      }
+    } catch (e) {
+      // A disappearing toast must not leave on-screen buttons hidden after a disconnect.
+      hilog.warn(0x4D47, 'NGGame', 'controller notification unavailable');
     }
     this.controllers = n;
     this.updateTouch();
@@ -151,6 +179,7 @@ struct Game {
   // all the time. "Auth failed" means the system does not take it from this package; the runtime's own frequency keeper
   // (native-harmonyos/ohos/ohos_sched.c) works either way.
   private reportGameScene(): void {
+    const session = this.sceneEpoch;
     const context = this.context();
     const pack: gamePerformance.GamePackageInfo = {
       messageType: 0, bundleName: context.abilityInfo.bundleName, appVersion: '1.0.0', engineType: 200, gameType: 2,
@@ -163,12 +192,15 @@ struct Game {
     };
     try {
       gamePerformance.init(pack).then(() => {
+        if (session !== this.sceneEpoch) return;
         hilog.info(0x4D47, 'NGGame', 'game performance: init ok');
         return gamePerformance.updateGameInfo(scene);
       }).then(() => {
+        if (session !== this.sceneEpoch) return;
         hilog.info(0x4D47, 'NGGame', 'game performance: scene reported (gaming, CPU 3, GPU 3, %{public}d fps, %{public}s)',
           GameProfile.sceneFps, GameProfile.sceneKeyThread);
-        this.devicePoll = setInterval(() => { this.deviceState(); }, 5000);
+        this.sceneReady = true;
+        this.startDevicePoll();
       }).catch((e: BusinessError) => {
         hilog.warn(0x4D47, 'NGGame', 'game performance: %{public}d %{public}s', e.code, e.message);
       });
@@ -179,13 +211,32 @@ struct Game {
 
   // Every 5 s: the system's view of the phone (temperature control level 1 - 6, GPU load levels 1 - 10 by stage, GPU
   // frequency), one hilog line.
+  private startDevicePoll(): void {
+    if (!this.sceneReady || this.poll < 0 || this.devicePoll >= 0 || this.deviceFails >= 5) return;
+    const epoch = this.pollEpoch;
+    this.devicePoll = setInterval(() => {
+      if (epoch === this.pollEpoch && this.devicePoll >= 0 && !this.devicePending) this.deviceState();
+    }, 5000);
+  }
+
+  private deviceQueryFailed(): void {
+    this.devicePending = false;
+    if (++this.deviceFails < 5) return;
+    if (this.devicePoll >= 0) clearInterval(this.devicePoll);
+    this.devicePoll = -1;
+  }
+
   private deviceState(): void {
+    const epoch = this.pollEpoch;
+    this.devicePending = true;
     const scope: Array<gamePerformance.DeviceInfoParameter> = [
       { deviceInfoType: gamePerformance.DeviceInfoType.GPU },
       { deviceInfoType: gamePerformance.DeviceInfoType.THERMAL }
     ];
     try {
       gamePerformance.getDeviceInfoByScope(scope).then((d: gamePerformance.DeviceInfo) => {
+        if (epoch !== this.pollEpoch) return;
+        this.devicePending = false;
         this.deviceFails = 0;
         const g = d.gpuInfo;
         const t = d.thermalInfo;
@@ -194,19 +245,55 @@ struct Game {
           d.tempLevel, g?.gpuLoadLevel ?? -1, g?.vertexLoadLevel ?? -1, g?.fragmentLoadLevel ?? -1, g?.textureLoadLevel ?? -1,
           g?.bandwidthLoadLevel ?? -1, g?.currentFrequency ?? -1, t?.thermalMargin ?? -9, t?.thermalTrend ?? -999);
       }).catch((e: BusinessError) => {
+        if (epoch !== this.pollEpoch) return;
+        this.deviceQueryFailed();
         hilog.warn(0x4D47, 'NGGame', 'device state: %{public}d %{public}s', e.code, e.message);
-        if (++this.deviceFails < 5) return;   // one refused query does not end the log for the session
-        if (this.devicePoll >= 0) clearInterval(this.devicePoll);
-        this.devicePoll = -1;
       });
     } catch (e) {
+      this.deviceQueryFailed();
       hilog.warn(0x4D47, 'NGGame', 'device state: %{public}s', String(e));
     }
   }
 
+  private startPolling(): void {
+    if (!this.pageAlive || this.poll >= 0) return;
+    const epoch = this.pollEpoch;
+    this.poll = setInterval(() => {
+      if (epoch === this.pollEpoch) this.checkControllers();
+    }, 1000);
+    if (this.loading) {
+      this.bootPoll = setInterval(() => {
+        if (epoch === this.pollEpoch && this.bootPoll >= 0) this.checkBoot();
+      }, 250);
+      this.checkBoot();
+    }
+    this.startDevicePoll();
+  }
+
+  private stopPolling(): void {
+    this.pollEpoch++;
+    if (this.poll >= 0) clearInterval(this.poll);
+    if (this.bootPoll >= 0) clearInterval(this.bootPoll);
+    this.poll = -1;
+    this.bootPoll = -1;
+    if (this.devicePoll >= 0) clearInterval(this.devicePoll);
+    this.devicePoll = -1;
+    this.devicePending = false;
+  }
+
   aboutToAppear(): void {
     const context = this.context();
+    try {
+      new SaveStore(context.filesDir, context.cacheDir).prepare();
+    } catch (e) {
+      this.failStart('save recovery');
+      return;
+    }
     this.settings = TotkSettings.load(context.filesDir);
+    if (this.settings.loadError) {
+      this.failStart('settings recovery');
+      return;
+    }
     this.standardPad = this.settings.get('touch_layout') === 'standard';
     // The first start writes the defaults: env.txt is otherwise written only when a setting changes, and without it the
     // runtime gets no system language (游戏语言 跟随系统 -> TOTK_LOCALE) and Kirby starts in English on a Chinese phone.
@@ -220,44 +307,111 @@ struct Game {
       }
     } catch (e) {
       hilog.error(0x4D47, 'NGGame', 'first settings: %{public}s', String(e));
+      this.failStart('settings recovery');
+      return;
     }
-    hilog.info(0x4D47, 'NGGame', 'start: %{public}s', totk.start(context.filesDir));
-    totk.onTextInput((req: TextRequest) => {
-      this.textValue = req.initial;
-      this.textAsk = req;
-    });
-    this.poll = setInterval(() => { this.checkControllers(); }, 1000);
-    this.bootPoll = setInterval(() => { this.checkBoot(); }, 250);
-    this.checkBoot();
+    this.pageAlive = true;
+    this.startFailure = '';
+    const generation = ++this.pageGeneration;
+    try {
+      // The runtime can ask for input as soon as its thread starts.
+      const registered = totk.onTextInput((req: TextRequest) => {
+        if (!this.pageAlive || generation !== this.pageGeneration) {
+          totk.textInputDone(req.serial, null);
+          return;
+        }
+        this.textValue = req.initial;
+        this.textAsk = req;
+      });
+      if (!registered) {
+        this.failStart('input registration');
+        return;
+      }
+      const result = totk.start(context.filesDir);
+      hilog.info(0x4D47, 'NGGame', 'start: %{public}s', result);
+      if (result !== 'started' && result !== 'already started') {
+        this.failStart(result);
+        return;
+      }
+    } catch (e) {
+      this.failStart(String(e));
+      return;
+    }
+    this.startPolling();
     this.reportGameScene();
   }
 
-  aboutToDisappear(): void {
-    if (this.poll >= 0) clearInterval(this.poll);
-    if (this.bootPoll >= 0) clearInterval(this.bootPoll);
-    if (this.devicePoll >= 0) clearInterval(this.devicePoll);
-    if (this.textAsk !== undefined) totk.textInputDone(this.textAsk.serial, null);
+  private failStart(reason: string): void {
+    this.pageAlive = false;
+    this.stopPolling();
+    this.answerText(null);
+    this.loading = false;
+    this.startFailure = '游戏启动失败。请检查可用空间，返回启动页后重试。';
+    if (reason === 'cannot create the runtime thread') {
+      this.startFailure = '系统无法创建运行线程。请关闭其他应用后重试。';
+    } else if (reason === 'save recovery') {
+      this.startFailure = '存档尚未就绪。请返回启动页，等待存档操作结束并检查备份。';
+    } else if (reason === 'settings recovery') {
+      this.startFailure = '无法读取设置。请返回启动页重试或修复设置。';
+    } else if (reason === 'input registration') {
+      this.startFailure = '无法连接文字输入服务。请返回启动页后重试。';
+    } else if (reason === 'start in progress') {
+      this.startFailure = '启动任务正在进行，请勿重复启动。';
+    }
+    hilog.error(0x4D47, 'NGGame', 'native start failed: %{public}s', reason);
   }
 
-  onPageShow(): void { totk.setForeground(true); }
-
-  onPageHide(): void { totk.setForeground(false); }
-
-  // Closing the settings without applying them (取消, the back gesture) drops their edits: the panel edits this.settings
-  // in place (@Link), and touch_controls is read from it every second (updateTouch), so it goes back to what is saved.
-  private closeSettings(): void {
-    this.showSettings = false;
+  private returnAfterFailure(): void {
     try {
-      this.settings = TotkSettings.load(this.context().filesDir);
+      const context = this.context();
+      const want: Want = { bundleName: context.abilityInfo.bundleName, abilityName: context.abilityInfo.name };
+      context.getApplicationContext().restartApp(want);
     } catch (e) {
-      hilog.error(0x4D47, 'NGGame', 'reload the settings: %{public}s', String(e));
+      this.startFailure = '无法返回启动页。请关闭应用后重新打开。';
     }
+  }
+
+  private selectButton(down: boolean): void {
+    if (down && (!this.pageAlive || !this.controlsForeground || this.menuOpen ||
+      this.showSettings || this.textAsk !== undefined)) return;
+    if (down === this.selectHeld) return;
+    this.selectHeld = down;
+    totk.setPadKey(SWITCH_MINUS_BIT, down);
+  }
+
+  aboutToDisappear(): void {
+    this.selectButton(false);
+    this.pageAlive = false;
+    this.stopPolling();
+    this.sceneEpoch++;
+    this.sceneReady = false;
+    this.deviceFails = 0;
+    this.answerText(null);
+  }
+
+  onPageShow(): void {
+    if (!this.pageAlive) return;
+    this.controlsForeground = true;
+    totk.setForeground(true);
+    this.startPolling();
+  }
+
+  onPageHide(): void {
+    this.controlsForeground = false;
+    this.selectButton(false);
+    this.resetVersion++;
+    this.stopPolling();
+    totk.setForeground(false);
   }
 
   // The back gesture opens and closes the game menu; it never leaves the game by itself.
   onBackPress(): boolean {
-    if (this.showSettings) {
-      this.closeSettings();
+    if (this.startFailure) {
+      this.returnAfterFailure();
+    } else if (this.textAsk !== undefined) {
+      this.answerText(null);
+    } else if (this.showSettings) {
+      this.showSettings = false;
     } else {
       this.menuOpen = !this.menuOpen;
     }
@@ -266,8 +420,16 @@ struct Game {
 
   private answerText(text: string | null): void {
     if (this.textAsk === undefined) return;
-    totk.textInputDone(this.textAsk.serial, text);
+    const serial = this.textAsk.serial;
     this.textAsk = undefined;
+    this.textValue = '';
+    totk.textInputDone(serial, text);
+  }
+
+  private validText(req: TextRequest): boolean {
+    const max = req.maxLength > 0 ? req.maxLength : 500;
+    return this.textAsk?.serial === req.serial && this.textValue.length >= req.minLength &&
+      this.textValue.length <= max && (!req.digitsOnly || /^[0-9]*$/.test(this.textValue));
   }
 
   @Builder
@@ -276,17 +438,18 @@ struct Game {
       Text(req.prompt.length > 0 ? req.prompt : '输入文字').fontSize(17).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
         .margin({ bottom: 12 })
       TextInput({ text: this.textValue, placeholder: req.maxLength > 0 ? '最多 ' + req.maxLength + ' 个字' : '' })
-        .type(req.digitsOnly ? InputType.Number : req.secure ? InputType.Password : InputType.Normal)
+        .type(req.secure ? (req.digitsOnly ? InputType.NUMBER_PASSWORD : InputType.Password) :
+          (req.digitsOnly ? InputType.Number : InputType.Normal))
         .maxLength(req.maxLength > 0 ? req.maxLength : 500)
         .defaultFocus(true)
         .backgroundColor(Ui.card2)
         .fontColor(Ui.text)
-        .onChange((v: string) => { this.textValue = v; })
-        .onSubmit(() => { if (this.textValue.length >= req.minLength) this.answerText(this.textValue); })
+        .onChange((v: string) => { if (this.textAsk?.serial === req.serial) this.textValue = v; })
+        .onSubmit(() => { if (this.validText(req)) this.answerText(this.textValue); })
       Row() {
-        GameButton({ label: '取消', onTap: () => { this.answerText(null); } }).margin({ right: 12 })
-        GameButton({ label: '确定', badgeName: 'check', primary: true, active: this.textValue.length >= req.minLength,
-          onTap: () => { this.answerText(this.textValue); } })
+        GameButton({ label: '取消', onTap: () => { if (this.textAsk?.serial === req.serial) this.answerText(null); } }).margin({ right: 12 })
+        GameButton({ label: '确定', badgeName: 'check', primary: true, active: this.validText(req),
+          onTap: () => { if (this.validText(req)) this.answerText(this.textValue); } })
       }.margin({ top: 14 })
     }
     .width('56%')
@@ -304,14 +467,21 @@ struct Game {
         .height('100%')
         .focusable(true)
         .defaultFocus(true)
-      if (this.loading) {
+      if (this.startFailure.length > 0) {
+        Column({ space: 16 }) {
+          Text(this.startFailure).fontSize(17).fontColor(Ui.text).textAlign(TextAlign.Center)
+          GameButton({ label: '返回启动页', primary: true, onTap: () => { this.returnAfterFailure(); } })
+        }.width('76%').padding(24).backgroundColor(Ui.bg2).borderRadius(16)
+      } else if (this.loading) {
         LoadingOverlay({ step: this.bootStep, overall: this.bootOverall, amount: this.bootAmount, elapsed: this.bootElapsed })
           .transition(TransitionEffect.OPACITY)
       }
-      if (this.areaWidth > 0 && this.areaHeight > 0) {
+      if (this.startFailure.length === 0 && this.areaWidth > 0 && this.areaHeight > 0) {
         if (this.touchShown && !this.loading) {
           PhoneControls({ areaWidth: this.areaWidth, areaHeight: this.areaHeight, dualStick: this.dualStick,
-            standard: this.standardPad })
+            standard: this.standardPad, resetVersion: this.resetVersion,
+            fadeWhenIdle: this.settings.get('touch_idle') === 'on',
+            controlEnabled: this.controlsForeground && !this.menuOpen && !this.showSettings && this.textAsk === undefined })
             .position({ x: 0, y: 0 })
         }
         // the game menu's pull tab: small and faint at the top centre, out of the keys' way; its touch area is larger
@@ -332,7 +502,7 @@ struct Game {
         GameMenu({ touchMode: this.touchMode, dualStick: this.dualStick, standard: this.standardPad,
           onResume: () => { this.menuOpen = false; },
           onSettings: () => {
-            this.settings = TotkSettings.load(this.context().filesDir);
+            this.settingsDraft = TotkSettings.load(this.context().filesDir);
             this.menuOpen = false;
             this.showSettings = true;
           },
@@ -342,17 +512,21 @@ struct Game {
           },
           onToggleLook: () => { this.dualStick = !this.dualStick; },
           onLayout: () => {
-            this.standardPad = !this.standardPad;
-            const layout = this.standardPad ? 'standard' : 'custom';
-            this.settings.set('touch_layout', layout);
+            const next = !this.standardPad;
+            const layout = next ? 'standard' : 'custom';
             try {
-              // kept for the next start: only this key, on the settings as saved (edits a cancelled settings panel left in
-              // this.settings must not ride along)
               const saved = TotkSettings.load(this.context().filesDir);
               saved.set('touch_layout', layout);
               saved.save(this.context().filesDir, screenLongSide(), screenShortSide());
+              this.settings.set('touch_layout', layout);
+              this.standardPad = next;
             } catch (e) {
               hilog.error(0x4D47, 'NGGame', 'save the layout: %{public}s', String(e));
+              try {
+                this.getUIContext().getPromptAction().showToast({ message: '未能保存按键布局，已保留原布局。' });
+              } catch (toastError) {
+                // No state change depends on toast availability.
+              }
             }
           },
           onHome: () => { this.goHome(); } })
@@ -361,8 +535,8 @@ struct Game {
         Stack() {
           Column().width('100%').height('100%').backgroundColor('#A6000000')
           Column() {
-            SettingsPanel({ settings: $settings, gameVersion: runtimeGameVersion(), applyLabel: '应用并重启',
-              onApply: () => { this.applySettings(); }, onClose: () => { this.closeSettings(); } })
+            SettingsPanel({ settings: $settingsDraft, gameVersion: runtimeGameVersion(), applyLabel: '应用并重启',
+              onApply: () => { this.applySettings(); }, onClose: () => { this.showSettings = false; } })
           }
           .width('88%').height('92%')
           .padding(14)
@@ -372,7 +546,10 @@ struct Game {
         }.width('100%').height('100%')
       }
       if (this.textAsk !== undefined) {
-        this.textDialog(this.textAsk)
+        Stack() {
+          Column().width('100%').height('100%').backgroundColor('#80000000').hitTestBehavior(HitTestMode.Block)
+          this.textDialog(this.textAsk)
+        }.width('100%').height('100%')
       }
     }
     .width('100%')
@@ -380,7 +557,7 @@ struct Game {
     .backgroundColor(Color.Black)
     .onKeyEvent((event: KeyEvent) => {
       if (event.keyCode === KEYCODE_BUTTON_SELECT && (event.type === KeyType.Down || event.type === KeyType.Up)) {
-        totk.setPadKey(SWITCH_MINUS_BIT, event.type === KeyType.Down);
+        this.selectButton(event.type === KeyType.Down);
         event.stopPropagation();
       }
     })

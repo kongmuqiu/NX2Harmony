@@ -32,6 +32,7 @@ const TABS: TabItem[] = [new TabItem('settings', '设置', 'settings'), new TabI
 struct Launcher {
   @State settings: TotkSettings = new TotkSettings();
   @State message: string = '';
+  @State starting: boolean = false;
   @State tab: string = 'settings';
   @State dataSize: number = -1;   // files/<dataDir>/romfs.bin in bytes, -1 when it is not there
   @State seedReady: boolean = false;
@@ -45,6 +46,7 @@ struct Launcher {
   aboutToAppear(): void {
     const filesDir = this.context().filesDir;
     this.settings = TotkSettings.load(filesDir);
+    if (this.settings.loadError) this.message = this.settings.loadError;
     this.checkData();
     this.getUIContext().animateTo({ duration: 1600, iterations: -1, playMode: PlayMode.Alternate, curve: Curve.EaseInOut },
       () => { this.glow = 0.7; });
@@ -56,24 +58,27 @@ struct Launcher {
   private checkData(): void {
     const filesDir = this.context().filesDir;
     try {
-      this.dataSize = fs.statSync(filesDir + '/' + GameProfile.dataDir + '/romfs.bin').size;
+      const info = fs.statSync(filesDir + '/' + GameProfile.dataDir + '/romfs.bin');
+      this.dataSize = info.isFile() ? info.size : -1;
     } catch (e) {
       this.dataSize = -1;
     }
     try {
-      this.seedReady = fs.statSync(filesDir + '/' + GameProfile.seed).size > 0;
+      const seed = fs.statSync(filesDir + '/' + GameProfile.seed);
+      this.seedReady = seed.isFile() && seed.size > 0;
     } catch (e) {
       this.seedReady = false;
     }
     try {
       this.saveSlots = new SaveStore(filesDir, this.context().cacheDir).currentSlots().length;
     } catch (e) {
-      this.saveSlots = 0;
+      this.saveSlots = -1;
     }
   }
 
   private saveSettings(): boolean {
     try {
+      this.message = '';
       this.settings.save(this.context().filesDir, screenLongSide(), screenShortSide());
       return true;
     } catch (e) {
@@ -82,29 +87,72 @@ struct Launcher {
     }
   }
 
+  private checkTransfer(): boolean {
+    if (!SaveStore.transferActive()) return true;
+    this.message = '正在处理存档，请等操作完成再启动。';
+    return false;
+  }
+
   private askStart(): void {
-    if (this.dataSize >= 0) {
+    if (this.starting || !this.checkTransfer()) return;
+    this.checkData();   // The computer may have replaced a missing or empty file while this page was open.
+    if (this.dataSize > 0) {
       this.start();
       return;
     }
-    this.getUIContext().showAlertDialog({
-      title: '手机上还没有游戏数据',
-      message: '在电脑上用 NX2Harmony 构建一次，它会把游戏数据推送到这台手机。没有数据时游戏无法启动。',
-      primaryButton: { value: '知道了', action: () => {} },
-      secondaryButton: { value: '仍然开始', action: () => { this.start(); } }
-    });
+    this.starting = true;
+    try {
+      this.getUIContext().showAlertDialog({
+        title: this.dataSize === 0 ? '游戏数据文件为空' : '未找到游戏数据',
+        message: '请在电脑上确认数据已完整传输。继续启动可能无法进入游戏。',
+        primaryButton: { value: '返回检查', action: () => { this.starting = false; } },
+        secondaryButton: { value: '仍然启动', action: () => { this.starting = false; this.start(); } },
+        cancel: () => { this.starting = false; }
+      });
+    } catch (e) {
+      this.starting = false;
+      this.message = '无法显示提示，请稍后重试。';
+    }
   }
 
-  private async start(): Promise<void> {
+  private start(): void {
+    if (this.starting || !this.checkTransfer() || !this.saveSettings()) return;
+    this.starting = true;
     const context = this.context();
-    if (!this.saveSettings()) return;
     try {
       const kept = new SaveStore(context.filesDir, context.cacheDir).autoBackup();
       if (kept.length > 0) hilog.info(0x4D47, 'NGLauncher', 'saves backed up: %{public}s', kept);
     } catch (e) {
       hilog.error(0x4D47, 'NGLauncher', 'save backup: %{public}s', String(e));
+      this.message = '存档自动备份失败，请检查可用空间和存档状态。';
+      try {
+        this.getUIContext().showAlertDialog({
+          title: '未能完成自动备份',
+          message: '继续游戏可能会更新当前存档。建议先返回存档页，确认有可恢复的备份。',
+          primaryButton: { value: '返回检查', action: () => { this.starting = false; } },
+          secondaryButton: { value: '仍然启动', action: () => { this.openGame(); } },
+          cancel: () => { this.starting = false; }
+        });
+      } catch (dialogError) {
+        this.starting = false;
+      }
+      return;
     }
-    this.getUIContext().getRouter().replaceUrl({ url: 'pages/Game' });
+    this.openGame();
+  }
+
+  private async openGame(): Promise<void> {
+    if (!this.checkTransfer()) {
+      this.starting = false;
+      return;
+    }
+    try {
+      await this.getUIContext().getRouter().replaceUrl({ url: 'pages/Game' });
+    } catch (e) {
+      this.starting = false;
+      this.message = '无法打开游戏页，请重试。';
+      hilog.error(0x4D47, 'NGLauncher', 'open game page: %{public}s', String(e));
+    }
   }
 
   @Builder
@@ -136,13 +184,13 @@ struct Launcher {
   @Builder
   private chips() {
     Row({ space: 8 }) {
-      StatusChip({ badgeName: 'data', label: '游戏数据', value: this.dataSize >= 0 ? formatBytes(this.dataSize) : '未推送',
-        state: this.dataSize >= 0 ? 0 : 2 }).layoutWeight(1)
+      StatusChip({ badgeName: 'data', label: '游戏数据', value: this.dataSize > 0 ? formatBytes(this.dataSize) : (this.dataSize === 0 ? '文件为空' : '未推送'),
+        state: this.dataSize > 0 ? 0 : 2 }).layoutWeight(1)
       StatusChip({ badgeName: 'shader', label: '着色器', value: this.seedReady ? '已就绪' : '首次生成',
         state: this.seedReady ? 0 : 1 }).layoutWeight(1)
       StatusChip({ badgeName: 'slot', label: '存档',
-        value: this.saveSlots > 0 ? (GameProfile.saveSlot.length > 0 ? this.saveSlots + ' 个' : '有') : '还没有',
-        state: 0 }).layoutWeight(1)
+        value: this.saveSlots < 0 ? '读取失败' : this.saveSlots > 0 ? (GameProfile.saveSlot.length > 0 ? this.saveSlots + ' 个' : '有') : '还没有',
+        state: this.saveSlots < 0 ? 2 : 0 }).layoutWeight(1)
     }.width('100%')
   }
 
@@ -151,7 +199,7 @@ struct Launcher {
     Stack() {
       Column().width('100%').height(62).borderRadius({ topLeft: 22, bottomRight: 22, topRight: 6, bottomLeft: 6 })
         .backgroundColor(GameProfile.accent).opacity(this.glow).blur(18)
-      GameButton({ label: '开始游戏', badgeName: 'play', primary: true, big: true, fill: true,
+      GameButton({ label: this.starting ? '准备启动' : '开始游戏', active: !this.starting, badgeName: 'play', primary: true, big: true, fill: true,
         onTap: () => { this.askStart(); } })
     }.width('100%')
   }

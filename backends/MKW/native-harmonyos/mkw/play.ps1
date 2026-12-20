@@ -12,7 +12,7 @@ param([Parameter(Mandatory = $true)][string]$Seq, [double]$Gap = 1.0, [int]$Hold
       [string]$Shot = '')
 . "$PSScriptRoot\..\ohos_env.ps1"
 $at = @{
-    'A' = @(2620, 924); 'DRIFT' = @(2305, 766); 'B' = @(2348, 1162); 'ZL' = @(2632, 569); 'X' = @(2249, 435)
+    'A' = @(2620, 924); 'DRIFT' = @(2305, 766); 'B' = @(2056, 1188); 'ZL' = @(2632, 569); 'X' = @(2249, 435)
     'R' = @(1993, 977); 'PLUS' = @(1737, 112); 'MENU' = @(1422, 55); 'L' = @(242, 660)
 }
 $stick = @(427, 1042); $push = 170

@@ -1,0 +1,9 @@
+[package]
+name="readpack"
+version="0.1.0"
+edition="2021"
+publish=false
+[lib]
+crate-type=["cdylib"]
+[dependencies]
+oozextract={version="=0.5.7",default-features=false}

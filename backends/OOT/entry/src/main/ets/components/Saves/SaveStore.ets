@@ -12,6 +12,7 @@ import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { zlib } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { common } from '@kit.AbilityKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { GameProfile } from '../../common/GameProfile';
 
 const KEEP_BACKUPS: number = 10;
@@ -51,6 +52,11 @@ function stamp(d: Date): string {
 function hexByte(b: number): string { return (b < 16 ? '0' : '') + b.toString(16); }
 
 export class SaveStore {
+  // All panels share the two scratch folders. A second panel may be opened while the first awaits a picker.
+  private static transferring: boolean = false;
+  static transferActive(): boolean { return SaveStore.transferring; }
+  canImport: () => boolean = () => true;
+
   private filesDir: string;
   private cacheDir: string;
 
@@ -59,29 +65,77 @@ export class SaveStore {
   private profile(): string { return this.filesDir + '/android/user-data'; }
   backupsDir(): string { return this.filesDir + '/android/save-backups'; }
 
-  // The live save root; create: make the account identity when it is missing (an import before the first start).
+  // Run this even on a direct start, before the runtime can make a new live folder.
+  prepare(): void {
+    if (SaveStore.transferActive()) throw new Error('正在处理存档，请稍后再启动');
+    this.root(false);
+  }
+
+  private static readLocalId(path: string): Uint8Array {
+    if (fs.statSync(path).size !== 16) throw new Error('存档标识长度不正确，已保留原文件');
+    const buf = new ArrayBuffer(16);
+    const f = fs.openSync(path, fs.OpenMode.READ_ONLY);
+    try {
+      if (fs.readSync(f.fd, buf) !== 16) throw new Error('存档标识读取不完整，请重试');
+    } finally {
+      fs.closeSync(f);
+    }
+    const id = new Uint8Array(buf);
+    if (id.every((b: number) => b === 0)) throw new Error('存档标识无效，已保留原文件');
+    return id;
+  }
+
+  private static writeNewLocalId(path: string, id: Uint8Array): void {
+    const temp = path + '.incoming';
+    try {
+      const f = fs.openSync(temp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        if (fs.writeSync(f.fd, id.buffer.slice(id.byteOffset, id.byteOffset + 16)) !== 16) {
+          throw new Error('存档标识写入不完整，请重试');
+        }
+        fs.fsyncSync(f.fd);
+      } finally {
+        fs.closeSync(f);
+      }
+      const check = SaveStore.readLocalId(temp);
+      for (let i = 0; i < 16; i++) {
+        if (check[i] !== id[i]) throw new Error('存档标识回读不一致，请重试');
+      }
+      if (fs.accessSync(path)) throw new Error('存档标识已发生变化，请重新导入');
+      fs.renameSync(temp, path);
+    } finally {
+      try {
+        if (fs.accessSync(temp)) fs.unlinkSync(temp);
+      } catch (e) {
+        hilog.warn(0x4D47, 'NGSaves', 'temporary identifier cleanup failed');
+      }
+    }
+  }
+
+  // Only an absent file can be created. Never truncate or regenerate an existing invalid identifier.
   root(create: boolean): string | undefined {
     const uidPath = this.profile() + '/account.uid';
-    let id: Uint8Array | undefined = undefined;
-    if (fs.accessSync(uidPath) && fs.statSync(uidPath).size === 16) {
-      const f = fs.openSync(uidPath, fs.OpenMode.READ_ONLY);
-      const buf = new ArrayBuffer(16);
-      fs.readSync(f.fd, buf);
-      fs.closeSync(f);
-      id = new Uint8Array(buf);
+    let id: Uint8Array;
+    if (fs.accessSync(uidPath)) {
+      id = SaveStore.readLocalId(uidPath);
     } else if (create) {
       const random = cryptoFramework.createRandom();
       do { id = random.generateRandomSync(16).data; } while (id.every((b: number) => b === 0));
       SaveStore.ensureDir(this.profile());
-      const f = fs.openSync(uidPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      fs.writeSync(f.fd, id.buffer.slice(id.byteOffset, id.byteOffset + 16));
-      fs.closeSync(f);
+      SaveStore.writeNewLocalId(uidPath, id);
+    } else {
+      return undefined;
     }
-    if (id === undefined || id.every((b: number) => b === 0)) return undefined;
     let name = '';
     for (let b = 15; b >= 8; b--) name += hexByte(id[b]);   // hi
     for (let b = 7; b >= 0; b--) name += hexByte(id[b]);    // lo
-    return this.profile() + '/save/' + name;
+    return SaveStore.recoverRoot(this.profile() + '/save/' + name);
+  }
+
+  private static recoverRoot(root: string): string {
+    // An interruption between the two directory renames leaves the complete old root here.
+    if (!fs.accessSync(root) && fs.accessSync(root + '.previous')) fs.renameSync(root + '.previous', root);
+    return root;
   }
 
   static files(dir: string): string[] {
@@ -106,13 +160,19 @@ export class SaveStore {
   currentSlots(): SaveSlot[] { return SaveStore.slots(this.root(false)); }
 
   private static copyTree(src: string, dst: string): number {
-    const files = SaveStore.files(src);
+    return SaveStore.copySelected(src, dst, SaveStore.files(src));
+  }
+
+  private static copySelected(src: string, dst: string, files: string[]): number {
+    if (files.length === 0) throw new Error('没有可复制的存档，当前存档未更改');
     SaveStore.ensureDir(dst);
     for (const rel of files) {
       const to = dst + '/' + rel;
       const cut = to.lastIndexOf('/');
       SaveStore.ensureDir(to.substring(0, cut));
-      fs.copyFileSync(src + '/' + rel, to);
+      const from = src + '/' + rel;
+      fs.copyFileSync(from, to);
+      if (fs.statSync(from).size !== fs.statSync(to).size) throw new Error('存档复制不完整：' + rel);
     }
     return files.length;
   }
@@ -128,6 +188,7 @@ export class SaveStore {
     if (!fs.accessSync(dir)) return [];
     const out: SaveBackup[] = [];
     for (const name of fs.listFileSync(dir)) {
+      if (name === '.pending') continue;   // a partial snapshot is never offered for restore
       const path = dir + '/' + name;
       if (!fs.statSync(path).isDirectory()) continue;
       out.push(new SaveBackup(name, path, fs.statSync(path).mtime, SaveStore.slots(path).length));
@@ -135,14 +196,51 @@ export class SaveStore {
     return out.sort((a: SaveBackup, b: SaveBackup) => b.name.localeCompare(a.name));
   }
 
-  // Copy the current saves to save-backups/<time>-<reason>; returns its name, or '' when there is nothing to keep.
-  backup(reason: string): string {
+  private static cleanup(dir: string): void {
+    try { SaveStore.remove(dir); } catch (e) {
+      hilog.warn(0x4D47, 'NGSaves', 'temporary directory cleanup failed');
+    }
+  }
+
+  // Only publish a complete snapshot. Two requests in the same second must never merge their files.
+  private snapshot(reason: string): string {
     const root = this.root(false);
-    if (root === undefined || SaveStore.files(root).length === 0) return '';
-    const name = stamp(new Date()) + '-' + reason;
-    SaveStore.copyTree(root, this.backupsDir() + '/' + name);
-    const all = this.backups();
-    for (let i = KEEP_BACKUPS; i < all.length; i++) SaveStore.remove(all[i].path);
+    if (root === undefined) return '';
+    const files = SaveStore.files(root);
+    if (files.length === 0) return '';
+    const dir = this.backupsDir();
+    const base = stamp(new Date()) + '-' + reason;
+    let name = base;
+    let serial = 0;
+    while (fs.accessSync(dir + '/' + name)) name = base + '-' + two(++serial);
+    const temp = dir + '/.pending';
+    SaveStore.remove(temp);
+    try {
+      SaveStore.copySelected(root, temp, files);
+      fs.renameSync(temp, dir + '/' + name);
+    } finally {
+      SaveStore.cleanup(temp);
+    }
+    return name;
+  }
+
+  // Rotation is maintenance after commit. Never delete the snapshot just published, even if the clock moved back.
+  private rotate(keep: string): void {
+    if (keep.length === 0) return;
+    try {
+      let retained = 1;
+      for (const backup of this.backups()) {
+        if (backup.name === keep) continue;
+        if (retained++ >= KEEP_BACKUPS) SaveStore.remove(backup.path);
+      }
+    } catch (e) {
+      hilog.warn(0x4D47, 'NGSaves', 'backup retention cleanup failed');
+    }
+  }
+
+  backup(reason: string): string {
+    const name = this.snapshot(reason);
+    this.rotate(name);
     return name;
   }
 
@@ -157,61 +255,110 @@ export class SaveStore {
     }
     if (signature.length === 0) return '';
     const marker = this.backupsDir() + '/last-auto.txt';
-    if (fs.accessSync(marker) && fs.readTextSync(marker) === signature) return '';
+    if (fs.accessSync(marker)) {
+      const saved = fs.readTextSync(marker);
+      const cut = saved.indexOf('\n');
+      if (cut > 0 && saved.substring(cut + 1) === signature &&
+        fs.accessSync(this.backupsDir() + '/' + saved.substring(0, cut))) return '';
+    }
     const name = this.backup('auto');
     if (name.length > 0) {
-      const f = fs.openSync(marker, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      fs.writeSync(f.fd, signature);
-      fs.closeSync(f);
+      try {
+        const f = fs.openSync(marker, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+        try { fs.writeSync(f.fd, name + '\n' + signature); } finally { fs.closeSync(f); }
+      } catch (e) {
+        // The snapshot is complete. A missing marker just makes the next launch back up again.
+        hilog.warn(0x4D47, 'NGSaves', 'automatic backup marker update failed');
+      }
     }
     return name;
   }
 
-  private replaceRootWith(source: string, files: string[]): void {
+  // Stage the selected data first. At the retention limit the selection can itself be the oldest backup.
+  // Each rename stays on the same filesystem. The previous tree remains available until activation succeeds.
+  private replaceRootWith(source: string, files: string[], reason: string): void {
+    if (files.length === 0) throw new Error('备份不存在或没有存档，当前存档未更改');
     const root = this.root(true);
     if (root === undefined) throw new Error('无法建立存档账号');
-    SaveStore.remove(root);
-    SaveStore.ensureDir(root);
-    for (const rel of files) {
-      const to = root + '/' + rel;
-      SaveStore.ensureDir(to.substring(0, to.lastIndexOf('/')));
-      fs.copyFileSync(source + '/' + rel, to);
+    const stage = root + '.incoming';
+    const previous = root + '.previous';
+    SaveStore.remove(stage);
+    try {
+      SaveStore.copySelected(source, stage, files);
+      const hadRoot = fs.accessSync(root);
+      const kept = this.snapshot(reason);
+      if (hadRoot) {
+        SaveStore.remove(previous);
+        fs.renameSync(root, previous);
+      }
+      try {
+        fs.renameSync(stage, root);
+      } catch (e) {
+        if (hadRoot) SaveStore.recoverRoot(root);
+        throw new Error('存档切换失败：' + String(e));
+      }
+      SaveStore.cleanup(previous);
+      this.rotate(kept);
+    } finally {
+      SaveStore.cleanup(stage);
     }
   }
 
   restore(b: SaveBackup): void {
-    this.backup('before-restore');
-    this.replaceRootWith(b.path, SaveStore.files(b.path));
+    if (SaveStore.transferActive()) throw new Error('正在处理其他存档操作');
+    this.replaceRootWith(b.path, SaveStore.files(b.path), 'before-restore');
   }
 
   private static copyStream(fromFd: number, toFd: number): void {
     const buf = new ArrayBuffer(1024 * 1024);
     for (;;) {
       const n = fs.readSync(fromFd, buf);
-      if (n <= 0) break;
-      fs.writeSync(toFd, buf, { length: n });
+      if (n === 0) break;
+      if (n < 0) throw new Error('存档读取失败');
+      let offset = 0;
+      while (offset < n) {
+        const data = offset === 0 ? buf : buf.slice(offset, n);
+        const written = fs.writeSync(toFd, data, { length: n - offset });
+        if (written <= 0 || written > n - offset) throw new Error('存档写入不完整');
+        offset += written;
+      }
+    }
+  }
+
+  private static copyDocument(source: string, destination: string, mode: number): void {
+    const from = fs.openSync(source, fs.OpenMode.READ_ONLY);
+    try {
+      const to = fs.openSync(destination, mode);
+      try { SaveStore.copyStream(from.fd, to.fd); } finally { fs.closeSync(to); }
+    } finally {
+      fs.closeSync(from);
     }
   }
 
   // Zip the current saves and let the player choose where to keep the file. Returns the file name, or '' if cancelled.
   async exportZip(context: common.UIAbilityContext): Promise<string> {
+    if (SaveStore.transferActive()) throw new Error('正在处理其他存档操作');
     const root = this.root(false);
     if (root === undefined || SaveStore.files(root).length === 0) throw new Error('还没有存档');
     const work = this.cacheDir + '/save-export';
-    SaveStore.remove(work);
-    const stage = work + '/' + GameProfile.saveZip;
-    SaveStore.copyTree(root, stage);
-    const name = GameProfile.saveZip + ' ' + stamp(new Date()) + '.zip';
-    const zip = work + '/' + name;
-    await zlib.compressFile(stage, zip, { level: zlib.CompressLevel.COMPRESS_LEVEL_DEFAULT_COMPRESSION });
-    const options = new picker.DocumentSaveOptions();
-    options.newFileNames = [name];
-    const uris = await new picker.DocumentViewPicker(context).save(options);
-    if (uris.length === 0) { SaveStore.remove(work); return ''; }
-    const from = fs.openSync(zip, fs.OpenMode.READ_ONLY);
-    const to = fs.openSync(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-    try { SaveStore.copyStream(from.fd, to.fd); } finally { fs.closeSync(from); fs.closeSync(to); SaveStore.remove(work); }
-    return name;
+    SaveStore.transferring = true;
+    try {
+      SaveStore.remove(work);
+      const stage = work + '/' + GameProfile.saveZip;
+      SaveStore.copyTree(root, stage);
+      const name = GameProfile.saveZip + ' ' + stamp(new Date()) + '.zip';
+      const zip = work + '/' + name;
+      await zlib.compressFile(stage, zip, { level: zlib.CompressLevel.COMPRESS_LEVEL_DEFAULT_COMPRESSION });
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [name];
+      const uris = await new picker.DocumentViewPicker(context).save(options);
+      if (uris.length === 0) return '';
+      SaveStore.copyDocument(zip, uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      return name;
+    } finally {
+      SaveStore.transferring = false;
+      SaveStore.cleanup(work);
+    }
   }
 
   private static junk(path: string): boolean {
@@ -250,21 +397,21 @@ export class SaveStore {
   // Let the player pick a zip, check it, back the current saves up and put the zip's saves in their place.
   // Returns the number of save slots imported, or -1 if the picker was cancelled.
   async importZip(context: common.UIAbilityContext): Promise<number> {
-    const options = new picker.DocumentSelectOptions();
-    options.maxSelectNumber = 1;
-    options.fileSuffixFilters = ['.zip'];
-    const uris = await new picker.DocumentViewPicker(context).select(options);
-    if (uris.length === 0) return -1;
+    if (SaveStore.transferActive()) throw new Error('正在处理其他存档操作');
     const work = this.cacheDir + '/save-import';
-    SaveStore.remove(work);
-    SaveStore.ensureDir(work);
-    const zip = work + '/in.zip';
-    const from = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
-    const to = fs.openSync(zip, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-    try { SaveStore.copyStream(from.fd, to.fd); } finally { fs.closeSync(from); fs.closeSync(to); }
-    const unpacked = work + '/unpacked';
-    SaveStore.ensureDir(unpacked);
+    SaveStore.transferring = true;
     try {
+      const options = new picker.DocumentSelectOptions();
+      options.maxSelectNumber = 1;
+      options.fileSuffixFilters = ['.zip'];
+      const uris = await new picker.DocumentViewPicker(context).select(options);
+      if (uris.length === 0 || !this.canImport()) return -1;
+      SaveStore.remove(work);
+      SaveStore.ensureDir(work);
+      const zip = work + '/in.zip';
+      SaveStore.copyDocument(uris[0], zip, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      const unpacked = work + '/unpacked';
+      SaveStore.ensureDir(unpacked);
       await zlib.decompressFile(zip, unpacked);
       const all = SaveStore.files(unpacked).filter((p: string) => !SaveStore.junk(p));
       for (const p of all) {
@@ -288,11 +435,12 @@ export class SaveStore {
       }
       const source = root.length > 0 ? unpacked + '/' + root.substring(0, root.length - 1) : unpacked;
       const slots = SaveStore.slots(source).length;
-      this.backup('before-import');
-      this.replaceRootWith(source, chosen);
+      if (!this.canImport()) return -1;
+      this.replaceRootWith(source, chosen, 'before-import');
       return slots;
     } finally {
-      SaveStore.remove(work);
+      SaveStore.transferring = false;
+      SaveStore.cleanup(work);
     }
   }
 }

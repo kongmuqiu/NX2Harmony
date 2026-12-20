@@ -18,6 +18,58 @@ export struct PhoneControls {
   @Prop dualStick: boolean = false;
   @Prop standard: boolean = false;   // the Switch's own layout (StandardKeys.ets) instead of the game's
 
+  @Prop fadeWhenIdle: boolean = false;
+  @State idle: boolean = false;
+  private fadeTimer: number = -1;
+  private fadeEpoch: number = 0;
+  private fingers: Set<number> = new Set<number>();
+
+  private cancelFade(): void {
+    this.fadeEpoch++;
+    if (this.fadeTimer !== -1) {
+      clearTimeout(this.fadeTimer);
+      this.fadeTimer = -1;
+    }
+  }
+
+  private armFade(): void {
+    if (!this.fadeWhenIdle || this.fingers.size > 0) return;
+    this.cancelFade();
+    const epoch = this.fadeEpoch;
+    this.fadeTimer = setTimeout(() => {
+      if (this.fadeEpoch !== epoch) return;
+      this.fadeTimer = -1;
+      if (this.fingers.size === 0 && this.fadeWhenIdle) this.idle = true;
+    }, 3000);
+  }
+
+  aboutToAppear(): void {
+    this.fingers.clear();
+    this.idle = false;
+    this.armFade();
+  }
+
+  aboutToDisappear(): void {
+    this.cancelFade();
+    this.fingers.clear();
+  }
+
+  private noteTouch(e: TouchEvent): void {
+    if (!this.fadeWhenIdle || e.type === TouchType.Move) return;
+    this.cancelFade();
+    this.idle = false;
+    if (e.type === TouchType.Cancel) {
+      this.fingers.clear();
+    } else {
+      for (let i = 0; i < e.changedTouches.length; ++i) {
+        const id = e.changedTouches[i].id;
+        if (e.type === TouchType.Down) this.fingers.add(id);
+        else if (e.type === TouchType.Up) this.fingers.delete(id);
+      }
+    }
+    this.armFade();
+  }
+
   private keySize(): number { return Math.max(42, Math.min(54, this.areaHeight * 0.137)); }
   private stickSize(): number { return Math.max(100, Math.min(128, this.areaHeight * 0.33)); }
   private x(fraction: number, width: number): number {
@@ -62,6 +114,8 @@ export struct PhoneControls {
         (k: KeySpec) => (this.standard ? 's' : 'g') + k.label + k.mask)
     }
     .width(this.areaWidth).height(this.areaHeight)
+    .opacity(this.fadeWhenIdle && this.idle ? 0.22 : 1)
+    .onTouch((e: TouchEvent) => { this.noteTouch(e); })
     .hitTestBehavior(HitTestMode.Transparent)
   }
 }

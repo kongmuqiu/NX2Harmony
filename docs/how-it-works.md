@@ -91,7 +91,7 @@ The preparation steps per game, each reported as a `step` event:
 |---|---|---|
 | unpack the 1.4.3 update | unpack the NUP's update part (every file's SHA-256 checked) | unpack the NUP's update part (checked the same way) |
 | merge the base and update RomFS, checked against 1.4.3 | rewrite `main` and `sdk` (against the expected hashes) | check the code modules (build IDs, SHA-256) |
-| RomFS patch files; on a screen wider than 16:9 also `romfs-patches-<W>x<H>` | runtime tables | store `main`, `sdk`, `subsdk0` uncompressed |
+| RomFS patch files; on a screen more than 1% wider than 16:9 also `romfs-patches-<W>x<H>` | runtime tables | store `main`, `sdk`, `subsdk0` uncompressed |
 | system fonts (`nx2h/fonts.py`) | pack the RomFS | rewrite the three modules |
 | shader translator (built in the .NET SDK container) | system fonts | runtime tables |
 | rewrite the game code | shader translator | pack the RomFS (about 12 minutes) |

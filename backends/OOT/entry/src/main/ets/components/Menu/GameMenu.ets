@@ -68,7 +68,7 @@ export struct GameMenu {
         Row() {
           Image($r('app.media.game_icon')).width(42).height(42).borderRadius(12).margin({ right: 12 })
           Column() {
-            Text('游 戏 暂 停').fontSize(11).fontWeight(FontWeight.Bolder).fontColor(GameProfile.accent)
+            Text('游 戏 菜 单').fontSize(11).fontWeight(FontWeight.Bolder).fontColor(GameProfile.accent)
             Text(GameProfile.title).fontSize(17).fontWeight(FontWeight.Bolder).fontColor(Ui.text).maxLines(1)
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           Stack() {

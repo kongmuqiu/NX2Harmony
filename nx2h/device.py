@@ -1,8 +1,8 @@
 """The phone, through DevEco's hdc. Settings, first found wins: nx2h.local.json {"hdc": {"exe", "server", "target"}},
 the TOTK backend's native-harmonyos/local.ohos.env / .ps1 (TOTK_HDC, TOTK_HDC_SERVER, TOTK_HDC_TARGET), the hdc of the
-DevEco Studio in use (find_deveco). Without a target, the one connected phone is used. When the server in use sees no
-phone, the other hdc servers running on this PC are asked (DevEco Studio may run its own, e.g. on port 48710); the first
-that sees one is used from then on and remembered (nx2h.local.json "hdc" "server").
+DevEco Studio in use (find_deveco). Without a target, the one connected phone is used. Once selected, a target stays
+pinned to this Hdc instance. A different local hdc server can be remembered (nx2h.local.json "hdc" "server") if it sees
+the same target.
 
 DevEco Studio: a PC may have several (an older beta on C:, a newer release on D:). Every one installed is looked for
 (find_deveco) and the one with the newest SDK is used for everything: hdc, the SDK the doctor checks, and the backends'
@@ -36,7 +36,7 @@ _SCREEN0 = re.compile(r"screen\[0\]:(.*?)(?=screen\[\d+\]:|$)", re.I | re.S)
 _PHYSICAL = re.compile(r"physicalresolution=(\d{1,5})x(\d{1,5})", re.I)
 _SIZE = re.compile(r"\s*(\d{1,5})\s*[xX\u00d7*:]\s*(\d{1,5})\s*")   # x, X, the multiplication sign, * or :
 _TARGET = re.compile(r"[0-9A-Za-z][0-9A-Za-z._:-]*")   # a serial number or <ip>:<port>: one word
-_OVERRIDE = re.compile(r"OverrideTimeout\s*=\s*(\d+)\s*ms", re.I)
+_OVERRIDE = re.compile(r"\bOverrideTimeout\s*=\s*(?:(\d+)\s*ms|N/A)\b", re.I)
 _BUNDLE = re.compile(r"[A-Za-z0-9._-]+")
 _SERVER_MODE = re.compile(r"(?:^|\s)-m(?:\s|$)")                 # hdc running as the server
 _SERVER_ADDR = re.compile(r"""(?:^|\s)-s\s*["']?([^\s"']+)""")    # its address: [::ffff:]127.0.0.1:<port>
@@ -85,7 +85,7 @@ def override_timeout(text: str):
     ("OverrideTimeout=<n>ms"), or None: none set ("N/A"), or one keep_awake sets (AWAKE_MS, or NEVER_MS from an
     earlier version: left by a build that was stopped by force, so not the phone's own)."""
     m = _OVERRIDE.search(text or "")
-    n = int(m.group(1)) if m else 0
+    n = int(m.group(1)) if m and m.group(1) else 0
     return n if 0 < n < NEVER_MS and n != AWAKE_MS else None
 
 
@@ -516,20 +516,19 @@ class Hdc:
         return parse_targets(self.run("list", "targets", timeout=timeout, with_target=False))
 
     def pick(self) -> str:
-        """The target to use: the configured one when connected, else the only one connected ('' when none or several).
-        With none on the server in use, another hdc server on this PC that has one (discover)."""
+        """Choose one phone once. A missing configured or previously selected phone is never replaced."""
         ts = self.targets()
-        if not ts and self.discover():
+        if (not ts or (self.target and self.target not in ts)) and self.discover():
             ts = self.targets()
-        if self.target and self.target in ts:
-            return self.target
+        if self.target:
+            return self.target if self.target in ts else ""
         if len(ts) == 1:
             self.target = ts[0]
             return self.target
         return ""
 
     def discover(self) -> str:
-        """Another hdc server running on this PC that sees a phone: used from now on and remembered in nx2h.local.json
+        """Another hdc server on this PC that sees the selected phone: used from now on and remembered in nx2h.local.json
         ("hdc": {"server": "127.0.0.1:<port>"}, beside the other hdc settings). '' when none does; then not asked again
         for DISCOVER_EVERY seconds (the app polls the phone every few seconds)."""
         if not self.available() or time.time() - _discovered[0] < DISCOVER_EVERY:
@@ -540,16 +539,22 @@ class Hdc:
         deadline = time.time() + 30
         for p in hdc_servers():
             if p == here:
-                continue   # the server in use: it has just said it sees no phone
+                continue   # the server in use has no matching phone
             if time.time() > deadline:
                 break
             other = copy.copy(self)
             other.server = f"127.0.0.1:{p}"
-            if other.targets(timeout=6):
-                self.server = other.server
-                config.save_local(hdc=dict(config.local().get("hdc") or {}, server=self.server))
-                _discovered[0] = 0.0
-                return self.server
+            visible = other.targets(timeout=6)
+            if not visible or (self.target and self.target not in visible):
+                continue
+            if not self.target:
+                if len(visible) != 1:
+                    break   # multiple phones and none selected
+                self.target = visible[0]   # pin before pick() rechecks the server
+            self.server = other.server
+            config.save_local(hdc=dict(config.local().get("hdc") or {}, server=self.server))
+            _discovered[0] = 0.0
+            return self.server
         _discovered[0] = time.time()
         return ""
 
@@ -626,25 +631,34 @@ class Hdc:
             yield
             return
         phone = copy.copy(self)
-        restore = self.restore_command(override_timeout(phone.shell("hidumper -s PowerManagerService -a -s", timeout=20)))
+        state = phone.shell("hidumper -s PowerManagerService -a -s", timeout=20)
+        # A failed or unfamiliar dump does not mean the user had no override. In
+        # that case only wake the screen, and never ask the GUI to reset it.
+        restore = ""
+        command = "power-shell wakeup"
+        if _OVERRIDE.search(state or "") and not hdc_said(state):
+            restore = self.restore_command(override_timeout(state))
+            command += f"; power-shell timeout -o {AWAKE_MS}"
         stop = threading.Event()
 
         def wake() -> None:
             while not stop.is_set():
-                phone.shell(f"power-shell wakeup; power-shell timeout -o {AWAKE_MS}", timeout=15)
+                phone.shell(command, timeout=15)
                 stop.wait(every)
 
         t = threading.Thread(target=wake, name="nx2h-keep-awake", daemon=True)
-        t.start()
-        if report:
+        if restore and report:
             report(True, restore)
         try:
+            t.start()
             yield
         finally:
             stop.set()
-            t.join(timeout=20)
-            phone.shell(restore, timeout=20)
-            if report:
+            if t.ident is not None:
+                t.join(timeout=20)
+                if restore:
+                    phone.shell(restore, timeout=20)
+            if restore and report:
                 report(False, restore)
 
     def mark_game(self, bundle: str, on: bool = True) -> tuple:

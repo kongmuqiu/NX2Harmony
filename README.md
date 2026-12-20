@@ -68,6 +68,9 @@ The packed app is portable: settings, the backends' locations, the icon cache an
 
 ## What's new
 
+- **0.4.0 · Source update.** Prepare supported textures locally, check shader request counts and warm pipelines on a return visit. Fixes include long-session command memory in Samurai Warriors 5, projected NPC panels in Z-A, safer save imports and touch input recovery. See [local rendering](docs/local-rendering.md). The six supported game versions are unchanged. Results vary by scene and device.
+- The desktop adapter for Tears of the Kingdom 1.4.3 now stages .nsz and .xcz files with lowercase extensions, preserving the original filename. If a hard link is unavailable, it needs space for a temporary copy.
+
 - **2026-12-06: version 0.3.0, Samurai Warriors 5.** One more game builds in one go, Being optimized: Samurai Warriors 5 1.03 (from the card image of the base game and the 1.03 update as `.nsz` or `.nsp`, with `prod.keys`; the system fonts come from the original card itself). Its backend, `backends/SW5`, is a copy imported like the others; its development notes stay in the game project. Unlike Mario Kart World and Kirby Star Allies, its rewrite runs the emulator equivalence check on your PC, as the port's own builds did (several minutes). Its shader seed is built on the PC from nothing (about 40 minutes), and so is an offline BC texture pack (about 3.9 GB), so the phone does not convert the textures while playing. It was tested only on a phone with 20 GB of memory: any phone can install it, and on a phone with less memory the build notes that the game may close itself when memory runs short ([CHANGELOG.md](CHANGELOG.md)).
 - **2026-12-03: version 0.2.0, Mario Kart World and Kirby Star Allies.** Two more games build in one go, both Being optimized: Mario Kart World 1.8.0 (Switch 2, from a NUP holding the v917504 update) and Kirby Star Allies 4.0.0 (from the 1G+1U card image, with `prod.keys`). Their backends, `backends/MKW` and `backends/KSA`, are copies imported like the others; their development notes stay in the game projects. Both shader seeds are built on the PC from nothing, and the rewritten code must match the images the ports recorded, so the emulator equivalence check the ports ran once is not run again on your PC. Mario Kart World was tested only on a phone with 20 GB of memory: any phone can install it, and on a phone with less memory the build notes that the game may close itself when memory runs short ([CHANGELOG.md](CHANGELOG.md)).
 - **2026-11-19: version 0.1.4, WSL 2 in the one-click install.** Docker Desktop needs WSL 2 and did not start without it ("WSL not installed"). The Environment page now checks WSL 2 and installs it (one administrator prompt, then a restart of Windows), starts Docker Desktop once it is installed, and says what keeps it from starting ([CHANGELOG.md](CHANGELOG.md)).
@@ -103,7 +106,7 @@ python nx2h.py scan <folder>...
 python nx2h.py build [<folder>...] [-k <folder with prod.keys>] [--game <title id>] [--tag <tag>] [--no-install] [--screen <W>x<H>] [--progress json]
 ```
 
-**Tears of the Kingdom on a wide screen.** The build lays the game's UI out for your phone's screen when it is wider than 16:9: the HUD sits at the screen's edges, backgrounds and cutscenes fill it. The resolution is read from the connected phone (`hidumper`, screen[0]); with no phone connected this part is skipped and the output says so, and `--screen 2848x1320` names the screen instead. The layout can only go into a folder the app makes itself, which it does when it starts with 「画面比例」 (aspect ratio) set to 「全面屏」 (full screen); a fresh install normally gets that folder in the same build. If it is missing (16:9 chosen in the settings, or settings made for another screen), the build goes on without the layout and the HUD stays in the middle at 16:9; choose 「全面屏」 in the settings, tap 「开始游戏」 once and build again. Choosing 「居中 16:9」 for the HUD under 「画面」 in the game's settings brings the original layout back.
+**Tears of the Kingdom on a wide screen.** The build lays the game's UI out for your phone's screen only when the screen is more than 1% wider than 16:9. At exactly 1% the original layout stays in use. In the wide layout, the HUD sits at the screen's edges and backgrounds and cutscenes fill it. The resolution is read from the connected phone (`hidumper`, screen[0]); with no phone connected this part is skipped and the output says so, and `--screen 2848x1320` names the screen instead. The layout can only go into a folder the app makes itself, which it does when it starts with 「画面比例」 (aspect ratio) set to 「全面屏」 (full screen); a fresh install normally gets that folder in the same build. If it is missing (16:9 chosen in the settings, or settings made for another screen), the build goes on without the layout and the HUD stays in the middle at 16:9; choose 「全面屏」 in the settings, tap 「开始游戏」 once and build again. Choosing 「居中 16:9」 for the HUD under 「画面」 in the game's settings brings the original layout back.
 
 `--progress json` prints one JSON event per line, in the format of nxnative's `build_ipa_from_nsp.py` (see nxnative's `docs/frontends.md`), so a graphical front end can read it directly.
 
@@ -210,6 +213,9 @@ NX2Harmony 是一个 Windows 桌面软件，另带命令行。它用你自己的
 
 ## 更新说明
 
+- **0.4.0 · 源码更新。** 新增可选的电脑端贴图预转换、着色器请求统计和手机管线预热。修复战国无双 5 长时间游玩的命令副本积累、宝可梦 Z-A 的对话气泡位置、存档导入保护和触控释放问题。详见[本机渲染准备](docs/local-rendering.zh-CN.md)。支持的六款游戏版本不变，实际表现取决于设备和场景。
+- 王国之泪 1.4.3 的桌面适配器会在暂存时将 .nsz 和 .xcz 扩展名统一为小写，原文件名保持不变。无法创建硬链接时，需要为临时副本预留空间。
+
 - **2026-12-06：0.3.0，新增战国无双 5。** 又有一个游戏能一键构建，是“优化中”：战国无双 5 1.03（用本体的卡带镜像和 `.nsz` 或 `.nsp` 的 1.03 更新，加 `prod.keys`；系统字体就从原版卡带里取）。它的后端 `backends/SW5` 和其他后端一样是导入的副本，开发记录留在它的游戏工程里。和马力欧赛车世界、星之卡比不同，它的改写照移植时的做法，在你的电脑上也跑模拟器等价检查（几分钟）。着色器种子在电脑上从头构建（约 40 分钟），离线的 BC 纹理包（约 3.9 GB）也在电脑上做好，手机玩的时候就不用再转换纹理。它只在 20 GB 内存的手机上测试过：任何手机都能装，内存更少的手机上构建会提示，运行中可能因内存不足闪退（[CHANGELOG.md](CHANGELOG.md)）。
 - **2026-12-03：0.2.0，新增马力欧赛车世界和星之卡比 新星同盟。** 又有两个游戏能一键构建，都是“优化中”：马力欧赛车世界 1.8.0（Switch 2，用含 v917504 更新的 NUP）和星之卡比 新星同盟 4.0.0（用 1G+1U 卡带镜像，加 `prod.keys`）。它们的后端 `backends/MKW` 和 `backends/KSA` 和其他后端一样是导入的副本，开发记录留在各自的游戏工程里。两个游戏的着色器种子都在电脑上从头构建；改写出的代码必须与移植时记录的映像一致，所以移植时跑过一次的模拟器等价检查不在你的电脑上重跑。马力欧赛车世界只在 20 GB 内存的手机上测试过：任何手机都能装，内存更少的手机上构建会提示，运行中可能因内存不足闪退（[CHANGELOG.md](CHANGELOG.md)）。
 - **2026-11-19：0.1.4，一键安装会装 WSL 2。** Docker Desktop 要用 WSL 2，没有它就起不来（“WSL not installed”）。“环境”页现在检查并安装 WSL 2（弹一次管理员确认，装完重启电脑），Docker Desktop 装好后接着启动，起不来时说明原因（[CHANGELOG.md](CHANGELOG.md)）。
@@ -245,7 +251,7 @@ python nx2h.py scan <文件夹>...
 python nx2h.py build [<文件夹>...] [-k <prod.keys 所在文件夹>] [--game <title id>] [--tag <标签>] [--no-install] [--screen <宽>x<高>] [--progress json]
 ```
 
-**王国之泪的全面屏布局。** 手机屏幕比 16:9 宽时，构建会按这块屏幕生成一套界面布局：HUD 贴到屏幕两边，背景和过场铺满。分辨率从连着的手机读（`hidumper` 的 screen[0]）；没连手机时这一步先跳过，输出里会说明；也可以用 `--screen 2848x1320` 直接指定。这套布局只能放进应用自己建的文件夹，应用在「画面比例」为「全面屏」时启动才会建它；全新安装时，通常同一次构建里就会建好。缺这个文件夹时（设置里选了 16:9，或设置是按另一块屏幕做的），构建照常继续，只是不推这套布局，HUD 先在中间 16:9；在设置里选「全面屏」、点一次「开始游戏」，再构建一次就会补上。游戏设置「画面」里的 HUD 选「居中 16:9」，就回到原来的布局。
+**王国之泪的全面屏布局。** 手机屏幕的宽高比相对 16:9 增幅超过 1% 时，构建工具才会生成全面屏布局。增幅刚好为 1% 时沿用原布局。全面屏布局下，HUD 贴到屏幕两边，背景和过场铺满。分辨率从连着的手机读（`hidumper` 的 screen[0]）；没连手机时这一步先跳过，输出里会说明；也可以用 `--screen 2848x1320` 直接指定。这套布局只能放进应用自己建的文件夹，应用在「画面比例」为「全面屏」时启动才会建它；全新安装时，通常同一次构建里就会建好。缺这个文件夹时（设置里选了 16:9，或设置是按另一块屏幕做的），构建照常继续，只是不推这套布局，HUD 先在中间 16:9；在设置里选「全面屏」、点一次「开始游戏」，再构建一次就会补上。游戏设置「画面」里的 HUD 选「居中 16:9」，就回到原来的布局。
 
 `--progress json` 每行输出一个 JSON 事件，格式与 nxnative 的 `build_ipa_from_nsp.py` 相同（见 nxnative 的 `docs/frontends.md`），图形前端可以直接读取。
 

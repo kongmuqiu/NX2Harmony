@@ -3,6 +3,10 @@
 
     nx2h setup [--fix]                  check this PC and the phone; --fix installs what winget can
     nx2h scan <folder>...               which games and versions the folders hold, and what each still needs
+    nx2h textures --game <slug> [--part main|extra|terrain|all] [--sample N | --prepare | --verify | --send]
+                                        build or check optional local texture caches for a prepared game
+    nx2h shaders [--game <slug>] [--json] [--save-baseline | --clear-baseline]
+                                        list request counts and compare with this PC's local baseline
     nx2h build [<folder>...] [-k <folder with prod.keys>] [--game <title id>] [--no-install] [--progress json]
                [--screen <width>x<height>]   (the screen the game's UI is laid out for; default: the phone's)
                                         prepare, build the signed HAP, install it and send the game data

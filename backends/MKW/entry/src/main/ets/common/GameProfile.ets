@@ -43,21 +43,20 @@ export class GameProfile {
 // touch_merge_locked), so one key may hold two buttons.
 // Mario Kart World, held in both hands: the left thumb steers (the stick, PhoneControls: 0.15, 0.79) and has 道具 (L)
 // above it, so L and R can be held at once; the right thumb rests on 加速 (A) with 漂移 up-left of it (A + R: one
-// finger accelerates and hops / drifts, held for a charge jump), 刹车 (B) under it, 道具 (ZL) above it and 后视 (X)
+// finger accelerates and hops / drifts, held for a charge jump), 刹车 (B) below R, 道具 (ZL) above A and 后视 (X)
 // further up; R alone (menus, a standing charge) sits left of 漂移; 暂停 (+) at the top beside the game menu's tab.
 // Menus: A confirms, B goes back, the stick moves. The other buttons (Y, −, D-pad, ZR, stick clicks): 按键布局 标准手柄.
 // Placement: 加速 and 道具 ZL lean on the right side bar of the 16:9 picture (on a 2848x1320 panel the bars are ~0.088
-// of the width each) and reach into the picture, 道具 L leans on the left one; 漂移, 刹车, R and 后视 are inside the
-// picture and may cover the rank HUD at the bottom right. 加速 and 道具 ZL keep at least 27 vp from the right edge (the
-// system's side-swipe back gesture; 731x338 vp is the narrowest area checked), every key at least 8.5 vp from the next.
-// TODO(P5): HUD positions not measured yet; move keys off the rank / lap / item HUD from a race capture. Also try 道具
+// of the width each) and reach into the picture, 道具 L leans on the left one. The race rank on a 2848x1320 panel
+// starts near x=0.78, y=0.845. Keep B to its left, below R and clear of the optional right stick even when pressed.
+// TODO(P5): Check lap / item HUD placement on a race capture. Also try 道具
 // ZL as A + ZL (257) and 后视 as A + X (5), so the right thumb need not leave 加速 for them, as 漂移 does (they would
 // then also confirm in menus).
 export const ACTION_KEYS: KeySpec[] = [
   new KeySpec('道具 L', 'throw', 64, 0.085, 0.50, 1.05, '#FF5D6C'),
   new KeySpec('加速 A', 'accel', 1, 0.92, 0.70, 1.35, '#35D07F'),
   new KeySpec('漂移', 'drift', 129, 0.81, 0.58, 1.3, '#5B8CFF'),
-  new KeySpec('刹车 B', 'brake', 2, 0.825, 0.88, 1, '#FFC53D'),
+  new KeySpec('刹车 B', 'brake', 2, 0.722, 0.90, 1, '#FFC53D'),
   new KeySpec('道具 ZL', 'throw', 256, 0.925, 0.43, 1.05, '#FF5D6C'),
   new KeySpec('后视 X', 'eye', 4, 0.79, 0.33, 0.87, ''),
   new KeySpec('R', '', 128, 0.70, 0.74, 0.8, '#5B8CFF'),

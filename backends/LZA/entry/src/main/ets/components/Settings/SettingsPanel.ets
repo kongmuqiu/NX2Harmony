@@ -24,7 +24,7 @@ function presetBadge(name: string): string {
   switch (name) {
     case '流畅': return 'gauge';
     case '画质': return 'sparkle';
-    case '高帧率': return 'play';
+    case '完整绘制': return 'play';
     default: return 'settings';
   }
 }

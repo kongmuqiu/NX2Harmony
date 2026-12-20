@@ -3916,6 +3916,55 @@ static uint32_t pipe_write_mask(const pipe_key *k) {   /* the key's channel mask
     return mask;
 }
 #include "vk_pso_runtime.inc"
+
+/* Both fast-link and ordinary publication run this with g_pq_mu held. Keep the
+ * reader and file checks strict. A state the format cannot encode stays live only. */
+static unsigned g_ohos_warm_workers = 1;
+static int g_ohos_warm_large;
+static void pso_collect_checked(pipe_ent *e) {
+    if (!g_pso_collect) return;
+    pso_record r;
+    pso_encode(&e->k, &r);
+    r.capture = e->capture;
+    if (pso_valid(&r)) {
+        /* A prewarm is not evidence of a new in-game request. Do not inflate the
+         * frequency or invalidate the saved file on every speculative rebuild.
+         * Keep the collection index for later capture promotion by pso_demand. */
+        if (e->list_index) {
+            uintptr_t old=(uintptr_t)nvn_hm_get(&g_pso_keys,r.key);
+            if (old && old <= g_pso_count) {
+                e->collected=(uint32_t)old;
+                if (r.capture && !g_pso_records[old-1].capture) {
+                    g_pso_records[old-1].capture=1;
+                    ++g_pso_generation;
+                }
+                return;
+            }
+        }
+        pso_collect_success(e);
+        return;
+    }
+    static unsigned rejected;
+    if (rejected++ >= 6) return;
+    const pipe_key *pk=&e->k;
+    unsigned attr=0, divisor=0, target=0, factor=0, eq=0;
+    for(unsigned i=0;i<16;i++) {
+        if (pk->attr[i].stream>attr) attr=pk->attr[i].stream;
+        if (pk->stream[i].instanced>divisor) divisor=pk->stream[i].instanced;
+    }
+    for(unsigned i=0;i<8;i++) {
+        const blend_st *b=pk->blend+i;
+        if ((unsigned)b->target>target) target=b->target;
+        unsigned v[6]={b->src_rgb,b->dst_rgb,b->src_a,b->dst_a,b->eq_rgb,b->eq_a};
+        for (int j=0;j<4;j++) if(v[j]>factor) factor=v[j];
+        for (int j=4;j<6;j++) if(v[j]>eq) eq=v[j];
+    }
+    LOGV("[pso-collect] runtime only: vs=%d fs=%d mode=%u attachments=%u samples=%u blend=%u states=%u,%u,%u,%u,%u capture=%u attr=%u inst=%u target=%u factor=%u eq=%u",
+         pso_name(r.key,0),pso_name(r.key+80,1),pso_u32(r.key+160),
+         (unsigned)pk->ncolor,(unsigned)pk->samples,(unsigned)pk->blend_en,(unsigned)pk->a2c,
+         (unsigned)pk->poly_mode,(unsigned)pk->topo_class,(unsigned)pk->depth_clamp,(unsigned)pk->logic_op,
+         (unsigned)r.capture,attr,divisor,target,factor,eq);
+}
 static void pipe_enqueue(pipe_ent *e) {
     pthread_mutex_lock(&g_pq_mu);
     if (g_pq_tail) g_pq_tail->next = e; else g_pq_head = e;
@@ -4186,7 +4235,7 @@ static VkPipeline pipe_fast_get(pipe_ent *e) {
         while (elapsed > max && !atomic_compare_exchange_weak(&g_library_stats.fast_link_window_max_ns, &max, elapsed)) {}
         if (!r) {
             e->fast = p; atomic_fetch_add(&g_library_stats.fast_links, 1);
-            if (g_pso_collect) { pthread_mutex_lock(&g_pq_mu); pso_collect_success(e); pthread_mutex_unlock(&g_pq_mu); }
+            if (g_pso_collect) { pthread_mutex_lock(&g_pq_mu); pso_collect_checked(e); pthread_mutex_unlock(&g_pq_mu); }
         } else {
             if (p) vkDestroyPipeline(V.dev, p, NULL);
             LOGV("[pipeline-library] fast link failed: %d; keeping ordinary worker/backoff path", r);
@@ -4217,7 +4266,7 @@ static vk_lend pipe_publish(pipe_ent *e, VkResult r, VkPipeline p, uint64_t dt) 
                  (void *)e, ((vk_shader *)e->k.vs)->key, e->k.fs ? ((vk_shader *)e->k.fs)->key : "-", r);
         e->failures++;
     } else if (e->failures) LOGV("pipeline recovered key %p after %u failed attempts", (void *)e, e->failures);
-    if (!r) pso_collect_success(e);
+    if (!r) pso_collect_checked(e);
     pso_complete(e, r, dt);
     e->optimized_ns = dt;
     e->p = p;
@@ -4273,6 +4322,27 @@ static int pipe_build_now(pipe_ent *e) {
     }
     return state;
 }
+/* One background builder only. Keep the foreground pressure, sync and real-demand
+ * gates. Don't sleep 100 ms after every 10 ms per-pipeline cooldown. */
+/* g_pq_mu is held. A 30 Hz movie in a 60 Hz menu can refresh the soft
+ * 500 ms GPU pacing hint every few frames. Give a large local queue a bounded
+ * chance to issue one job on worker zero when otherwise idle. Demand, queue,
+ * synchronous-build and foreground cooldown guards remain in effect. */
+static uint64_t g_ohos_next_idle;
+static uint64_t pso_soft_pressure(unsigned worker) {
+    uint64_t busy=atomic_load_explicit(&g_pso_pressure_until,memory_order_relaxed);
+    if (!worker && g_ohos_warm_workers>1 && !g_pw_active &&
+        g_ohos_next_idle && busy>g_ohos_next_idle) return g_ohos_next_idle;
+    return busy;
+}
+
+static inline long pso_wait_ns(uint64_t now, uint64_t after_job, uint64_t pressure) {
+    uint64_t ready=after_job>pressure ? after_job : pressure;
+    if (ready<=now) return 0;
+    uint64_t dt=ready-now;
+    return (long)(dt<100000000ull ? dt : 100000000ull);
+}
+
 static void *pipe_worker(void *arg) {
     char name[16]; snprintf(name, sizeof name, "totk-pipe%u", (unsigned)(uintptr_t)arg);
     totk_thread_start(name, NULL);
@@ -4283,12 +4353,18 @@ static void *pipe_worker(void *arg) {
         int background = 0;
         for (;;) {
             if (g_pq_head) break;
-            if (g_pw_head && (uintptr_t)arg == 0 && pso_allow_background(g_pq_active != 0, g_pso_sync,
-                    host_now_ns() < atomic_load_explicit(&g_pso_pressure_until, memory_order_relaxed),
-                    g_pw_active, host_now_ns(), g_pw_pause_until)) { background = 1; break; }
-            if (!g_pw_head) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
+            if (g_pw_head && (uintptr_t)arg < g_ohos_warm_workers && pso_allow_background(g_pq_active != 0, g_pso_sync,
+                    host_now_ns() < pso_soft_pressure((unsigned)(uintptr_t)arg),
+                    (unsigned)g_pw_active >= g_ohos_warm_workers, host_now_ns(), g_pw_pause_until)) { background = 1; break; }
+            if (!g_pw_head || (uintptr_t)arg >= g_ohos_warm_workers) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
             else {
-                struct timespec wake; clock_gettime(CLOCK_REALTIME, &wake); wake.tv_nsec += 100000000;
+                long wait_ns=100000000;
+                if (!g_pq_active && !g_pso_sync && (unsigned)g_pw_active < g_ohos_warm_workers) {
+                    wait_ns=pso_wait_ns(host_now_ns(),g_pw_pause_until,
+                        pso_soft_pressure((unsigned)(uintptr_t)arg));
+                    if (!wait_ns) continue;
+                }
+                struct timespec wake; clock_gettime(CLOCK_REALTIME, &wake); wake.tv_nsec += wait_ns;
                 if (wake.tv_nsec >= 1000000000) { wake.tv_nsec -= 1000000000; wake.tv_sec++; }
                 pthread_cond_timedwait(&g_pq_cv, &g_pq_mu, &wake);
             }
@@ -4296,7 +4372,7 @@ static void *pipe_worker(void *arg) {
         pipe_ent *e;
         if (background) {
             e = g_pw_head; g_pw_head = e->next; if (!g_pw_head) g_pw_tail = NULL;
-            g_pw_active = 1;
+            ++g_pw_active;
 #ifdef TOTK_VK_TESTS
             if (!e->capture) g_pso_test_screen_started = 1;
             else if (g_pso_test_screen_started) g_pso_test_order_bad = 1;
@@ -4320,7 +4396,12 @@ static void *pipe_worker(void *arg) {
         vk_pipe_boost_restore(&lent);
         if (background || demand_active) {
             pthread_mutex_lock(&g_pq_mu);
-            if (background) { g_pw_active = 0; g_pw_pause_until = host_now_ns()+10000000; }
+            if (background) {
+                --g_pw_active;
+                g_ohos_next_idle=host_now_ns()+40000000ull;
+                uint64_t resume = host_now_ns() + (g_ohos_warm_workers>1 ? 4000000ull : 10000000ull);
+                if (resume > g_pw_pause_until) g_pw_pause_until = resume; /* preserve any longer foreground pause */
+            }
             g_pq_active -= demand_active;
             if (!g_pw_head && !g_pw_active) atomic_store_explicit(&g_pso_warming, 0, memory_order_relaxed);
             pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
@@ -4328,15 +4409,19 @@ static void *pipe_worker(void *arg) {
     }
     return NULL;
 }
+/* Optional first-use completeness. Predictors and the explicit prewarm queue keep
+ * their workers. A pipeline demanded by this draw must be present before it is used. */
+static int g_ohos_wait_for_pso;
 static int compile_threads(void) {
     static int n = -1;
     if (n < 0) {
-        const char *e = getenv("TOTK_VK_COMPILE_THREADS"); n = e && *e ? atoi(e) : 2; n = n < 0 ? 0 : n > 8 ? 8 : n;
+        const char *e = getenv("TOTK_VK_COMPILE_THREADS"); n = e && *e ? atoi(e) : (g_ohos_warm_large ? 3 : 2); n = n < 0 ? 0 : n > 8 ? 8 : n;
         e = getenv("TOTK_PIPE_WORKERS");
         if (e && *e) { n = atoi(e); n = n < 1 ? 1 : n > 4 ? 4 : n; }
         if (n && !V.has_cache_control) { LOGV("pipelines compile at the draw: the driver lacks pipelineCreationCacheControl"); n = 0; }
         for (int i = 0; i < n; i++) { pthread_t t; if (pthread_create(&t, NULL, pipe_worker, (void *)(uintptr_t)i)) { n = i; break; } pthread_detach(t); }
-        LOGV("pipelines the driver has to compile: %s", n ? "on worker threads, their draws skipped until ready (TOTK_VK_COMPILE_THREADS)" : "at the draw");
+        LOGV("pipelines the driver has to compile: %s", n ? (g_ohos_wait_for_pso ? "worker prewarm, wait on first use" :
+            "on worker threads, their draws skipped until ready (TOTK_VK_COMPILE_THREADS)") : "at the draw");
     }
     return n;
 }
@@ -4471,6 +4556,9 @@ void vk_pipeline_prewarm(void) {
 #ifndef TOTK_PSO_COLLECT_DEFAULT
 #define TOTK_PSO_COLLECT_DEFAULT 0
 #endif
+    const char *mode = getenv("TOTK_OHOS_PSO_MODE");
+    int local = mode && (!strcmp(mode,"warm") || !strcmp(mode,"complete"));
+    g_ohos_wait_for_pso = mode && !strcmp(mode,"complete");
     const char *collect = getenv("TOTK_PSO_COLLECT");
     g_pso_collect = collect ? atoi(collect) != 0 : TOTK_PSO_COLLECT_DEFAULT;
     const char *current_cache = vk_pcache_current_path();
@@ -4484,7 +4572,17 @@ void vk_pipeline_prewarm(void) {
         LOGV("[pso-collect] enabled; retained %u successful graphics keys", g_pso_count);
     }
     const char *path = getenv("TOTK_PSO_KEYS"), *enable = getenv("TOTK_PSO_PREWARM");
+    /* Explicit lists keep their full, existing validation and progress semantics. The
+     * local option reads only successful records already bound to this app's cache path.
+     * Load a bounded prefix in first-use order to avoid materializing an entire library. */
+    int automatic = local && !path && current_cache && g_pso_collect && g_pso_count;
+    if (automatic) path = g_pso_path;
     pso_record *records = path && (!enable || atoi(enable)) ? pso_read(path, &g_pw_total, g_pw_digest) : NULL;
+    if (automatic && records) {
+        if (g_pw_total > 768) g_pw_total = 768;
+        g_ohos_warm_large = g_pw_total > 512;
+        LOGV("[pso-local] startup %u/%u graphics states; complete=%d", g_pw_total, g_pso_count, g_ohos_wait_for_pso);
+    }
     if (path && (!enable || atoi(enable)) && !records) LOGV("[pso-prewarm] rejected unreadable/incompatible/checksum-failed list: %s", path);
     const char *cache = vk_pcache_current_path();
     if (cache) snprintf(g_pw_path, sizeof g_pw_path, "%s.pso-state", cache);
@@ -4509,8 +4607,14 @@ void vk_pipeline_prewarm(void) {
         }
     }
     free(records);
-    if (path) LOGV("[pso-prewarm] list=%s resumed=%u/%u missing=%u startup_ms=%.1f; background_worker_limit=1, demand first", path, g_pw_completed, g_pw_total, g_pw_missing, (host_now_ns()-g_pw_started)/1e6);
+    /* Large local sets use up to two helpers only when a third remains available
+     * for demand work. The existing outstanding-work and pressure guards still apply. */
+    unsigned warm_workers = head && g_ohos_warm_large && compile_threads()>=3 ? 2u : 1u;
+    if (path) LOGV("[pso-prewarm] resumed=%u/%u missing=%u startup_ms=%.1f; background_worker_limit=%u, demand first",
+                   g_pw_completed,g_pw_total,g_pw_missing,(host_now_ns()-g_pw_started)/1e6,warm_workers);
     pthread_mutex_lock(&g_pq_mu);
+    g_ohos_warm_workers = warm_workers;
+    g_ohos_next_idle = host_now_ns()+40000000ull;
     g_pw_head = head; g_pw_tail = tail;
     atomic_store_explicit(&g_pso_warming, head != NULL, memory_order_relaxed);
     atomic_store_explicit(&g_pso_ready, g_pso_collect || g_pw_total, memory_order_release);
@@ -4547,9 +4651,9 @@ static VkPipeline pipe_get(vk_shader *vs, vk_shader *fs, int prim, VkPipelineLay
         /* Only opt-in prediction-origin entries join at their first demand (upstream pso_pend_take).
            Skipping one could hide a draw that the original cache-only probe would have satisfied.
            Ordinary screen misses retain async/skipped-submission bounds; captures always join/build. */
-        if (pipe_pending(s) && (e->predicted || capture || (bound && e->wait_sub != sub && e->skipped >= bound))) {
+        if (pipe_pending(s) && (g_ohos_wait_for_pso || e->predicted || capture || (bound && e->wait_sub != sub && e->skipped >= bound))) {
             uint64_t t0 = host_now_ns();
-            if (!capture && !e->predicted) { HK_ADD(pipe_bounds, 1); LOGV("pipeline key %p reached %u skipped submissions: build/join synchronously", (void *)e, e->skipped); }
+            if (!g_ohos_wait_for_pso && !capture && !e->predicted) { HK_ADD(pipe_bounds, 1); LOGV("pipeline key %p reached %u skipped submissions: build/join synchronously", (void *)e, e->skipped); }
             pipe_predict_maybe(vk_exec_draw_next());
             s = pipe_build_now(e);
             uint64_t dt = host_now_ns() - t0; g_win_prewarm_wait++; g_win_prewarm_wait_ns += dt; g_cum_pipe_ns += dt;
@@ -4587,7 +4691,7 @@ static VkPipeline pipe_get(vk_shader *vs, vk_shader *fs, int prim, VkPipelineLay
        draws permanently changed plaza lighting (09a79bca6). Recognize aligned scene extents before this
        guard: e.g. requested960x540 renders960x536 and must not be mistaken for a persistent probe.
        Depth-only shadow maps retain the existing worker policy; no capture replay/deferral is added. */
-    int async = compile_threads() > 0 && (screen_aspect || !R.ncolor);
+    int async = compile_threads() > 0 && !g_ohos_wait_for_pso && (screen_aspect || !R.ncolor);
     pso_trace_target_log(&e->k, "demand", e->frame, VK_SUCCESS, 0);
     uint64_t t0 = host_now_ns(); VkPipeline p;
     int cache_probe = V.has_cache_control;
@@ -5998,8 +6102,11 @@ static void split_pass_check(vk_shader *const sh[6], int canvas_transfer) {
     vk_end_rendering_at(VK_PASS_END_SPLIT, n);
     g_split_submit = 1; g_split_cut = 1; g_split_count++;
 }
+static uint64_t g_present_n;
 #ifdef TOTK_GAME_ZA
 const void *g_za_lastbind[4]; int g_za_lastmask[4]; unsigned g_za_bindn;
+#include "vk_za_anchor.h"
+static za_world_panel g_za_world_panel;
 /* Z-A's UI is nn::ui2d, as Tears of the Kingdom's: its pane vertex shaders (the menu's ce7eacf8, c4072c2b, 22cc0011,
    d4734e0e, 47a9db5b, read in their translation) take a corner of the unit quad (one float2 attribute), place it by
    c3[33] (size .xy, offset .zw, y down), move it by the pane's rows c3[4..6] and project it by c3[0..3]; c3 is NVN
@@ -6009,7 +6116,7 @@ const void *g_za_lastbind[4]; int g_za_lastmask[4]; unsigned g_za_bindn;
    bottom), 2 the left only, 3 the right only (the menu's list panel -1..-0.2; the title's background pieces -1.09..0.91,
    -1.92..0.75, -0.16..2.48), 0 neither (widgets, the menu's panel, a speech bubble); -1 when this draw is not such a
    quad or its data cannot be read here. The text (c7ee515f: instanced, its own vertex positions) is never one. */
-static int za_ui_side(const p_draw *dw, const p_draw_idx *di, const vk_shader *vs, float x[2]) {
+static int za_ui_side(const p_draw *dw, const p_draw_idx *di, const vk_shader *vs, float x[2], float pane[3]) {
     uint32_t m = vs->vin_mask; if (!m || (m & (m - 1))) return -1;
     unsigned a = (unsigned)__builtin_ctz(m);
     if (a >= (unsigned)S.nattr || vk_vertex_fmt(S.attr[a].fmt) != VK_FORMAT_R32G32_SFLOAT) return -1;
@@ -6019,7 +6126,7 @@ static int za_ui_side(const p_draw *dw, const p_draw_idx *di, const vk_shader *v
     float c[34][4];
     if (!u->addr || u->size < sizeof c || !vk_resolve_span(u->addr, &b, &o, &avail) || avail < sizeof c) return -1;
     vk_ub_read(u->addr, c, sizeof c);
-    float x0 = 9, x1 = -9;
+    float x0 = 9, x1 = -9, y1 = -9;
     for (unsigned i = 0; i < 6; i++) {
         int64_t vertex = dw ? (int64_t)dw->first + i : 0;
         if (di) {
@@ -6038,8 +6145,9 @@ static int za_ui_side(const p_draw *dw, const p_draw_idx *di, const vk_shader *v
         for (int r = 0; r < 4; r++) q[r] = c[r][0] * w[0] + c[r][1] * w[1] + c[r][2] * w[2] + c[r][3];
         if (!(fabsf(q[3]) > 1e-6f) || !isfinite(q[0] / q[3])) return -1;
         x0 = fminf(x0, q[0] / q[3]); x1 = fmaxf(x1, q[0] / q[3]);
+        y1 = fmaxf(y1, q[1] / q[3]);
     }
-    x[0] = x0; x[1] = x1;
+    x[0] = x0; x[1] = x1; pane[0] = c[33][0]; pane[1] = c[33][1]; pane[2] = y1;
     return x0 <= -0.99f ? (x1 >= 0.99f ? 1 : 2) : x1 >= 0.99f ? 3 : 0;
 }
 #endif
@@ -6223,8 +6331,9 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
        as the Mac backend's edge +-2 does. Narrower strips at a side stay squeezed with the pieces next to them. */
     if (vk_canvas_on && count == 6 && R.ncolor && R.ctex[0] && vk_tex_canvas_window(R.ctex[0])) {
         float shown = pres_shown_aspect(); double f = vk_ui_aspect_factor(shown);
-        int side = 0; float x[2] = {0, 0};
-        if (shown > 0 && f > 1) side = za_ui_side(dw, di, sh[0], x);
+        int side = 0; float x[2] = {0, 0}, pane[3] = {0, 0, 0};
+        if (shown > 0 && f > 1) side = za_ui_side(dw, di, sh[0], x, pane);
+        if (!(shown > 0 && f > 1 && side != 1 && S.has_vp)) g_za_world_panel.stage = 0;
         if (shown > 0 && f != 1 && side != 1) {
             extern int totk_window_crop[4];
             int c[4]; memcpy(c, totk_window_crop, sizeof c);
@@ -6237,6 +6346,20 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
                 if (X1 - X0 > 1) {
                     g_ui_aspect.sx = side == 2 ? (cx + (X1 - cx) * sx - X0) / (X1 - X0) : (X1 - cx - (X0 - cx) * sx) / (X1 - X0);
                     g_ui_aspect.cx = side == 2 ? X0 : X1;
+                }
+            }
+            if (f > 1 && S.has_vp) {
+                float anchor;
+                if (za_world_anchor(&g_za_world_panel, g_present_n, (uintptr_t)R.ctex[0], sh[0]->key,
+                                    sh[1] ? sh[1]->key : NULL, x[0], x[1], pane[0], pane[1],
+                                    S.vp[0][0], S.vp[0][2], x0, w, (float)(1/f), &anchor)) {
+                    za_fit_radar(&g_za_world_panel, pane[2], S.vp[0][1], S.vp[0][3], x0, y0, w, h, (float)(1/f));
+                    g_ui_aspect.sx = (float)(1/f)*g_za_world_panel.compact_scale;
+                    g_ui_aspect.cx = anchor;
+                    if (g_za_world_panel.compact_scale < 1.0f) {
+                        g_ui_aspect.sy = g_za_world_panel.compact_scale;
+                        g_ui_aspect.cy = g_za_world_panel.compact_y;
+                    }
                 }
             }
             g_ui_aspect_on = vk_ui_aspect_on(&g_ui_aspect);
@@ -7071,7 +7194,7 @@ void vk_pd_write_note(const char *what, uint64_t dst, uint64_t n, const void *da
 }
 
 /* ---------- present: count frames; TOTK_VK_SHOT=<n> saves every n-th presented image as PNG (headless check) ---------- */
-static uint64_t g_present_n, g_present_t0, g_last_ticket; static double g_pres_t[64];
+static uint64_t g_present_t0, g_last_ticket; static double g_pres_t[64];
 static uint32_t crc_table[256];
 static uint32_t crc32_(const uint8_t *p, size_t n, uint32_t c) {
     if (!crc_table[1]) for (uint32_t i = 0; i < 256; i++) { uint32_t v = i; for (int k = 0; k < 8; k++) v = v & 1 ? 0xedb88320u ^ (v >> 1) : v >> 1; crc_table[i] = v; }
@@ -10909,6 +11032,29 @@ void vk_fg_test_present_cancel(void) { fg_adaptive_present_cancel(); }
 #endif
 /* Upstream hitch attribution, opt-in because per-frame median sorting and cross-thread atomics are not free.
    Drain every present, not only on hitches: detail lines describe one frame rather than everything since the last hitch. */
+/* Thirty real game presents in one line, independent of refresh callbacks and
+ * interpolated frames. Use monotonic deltas. Wall time is only for correlating an
+ * independently timed device action. Disabled with the long-frame diagnostic. */
+static void ohos_frame_intervals(uint64_t now, uint64_t n) {
+    static uint64_t prev,dt[30];
+    static unsigned used;
+    if (!g_hitch_on) { prev=0; used=0; return; }
+    if (!prev || now<=prev) { prev=now; used=0; return; }
+    dt[used++]=(now-prev+500)/1000;
+    prev=now;
+    if (used!=30) return;
+    used=0;
+    struct timespec wall;
+    if (clock_gettime(CLOCK_REALTIME,&wall)) return;
+    unsigned long long ms=(unsigned long long)wall.tv_sec*1000+(unsigned long long)wall.tv_nsec/1000000;
+    char out[480]; size_t off=0;
+    for (unsigned i=0;i<30;i++) {
+        int len=snprintf(out+off,sizeof out-off,"%s%llu",i ? "," : "",(unsigned long long)dt[i]);
+        if (len<0 || (size_t)len>=sizeof out-off) return;
+        off+=(size_t)len;
+    }
+    LOGV("[frame-times] end=%llu wall_ms=%llu us=%s",(unsigned long long)n,ms,out);
+}
 static void hitch_present(uint64_t now, uint64_t frame) {
     if (!g_hitch_on) return;
     typedef struct {
@@ -10937,6 +11083,11 @@ static void hitch_present(uint64_t now, uint64_t frame) {
     count++; sum += dt;
     if (dt >= 40000000 && dt / 1e6 >= 2.5 * median && logged < 24) {
         logged++;
+        if (v.bcstage_slices) {
+            LOGV("[bc-stage] frame=%llu ms=%.2f bytes=%llu slices=%llu",
+                 (unsigned long long)frame,v.bcstage_ns/1e6,(unsigned long long)v.bcstage_bytes,
+                 (unsigned long long)v.bcstage_slices);
+        }
         LOGV("hitch at frame %llu: +%.1f ms (median %.1f): replay %.1f ms in %llu submits (GPU wait %.1f ms); pipelines %llu (%.1f ms, %llu sync-built, %llu failed, %llu retry, %llu bounded, %llu skipped draws); shader loads %llu (%.0f KiB), variant lists %llu, requests %llu; descriptor pools %llu, chunks %llu, cpu steps %llu; gpu idles %llu (%.1f ms, %llu finishes, %llu flush waits, %llu pool drops); invalidates %llu (%.1f ms, %llu writebacks, %.1f MiB); game waits %llu (%.1f ms); completion %.1f ms, wake %.1f ms",
              (unsigned long long)frame, dt / 1e6, median, v.replay_ns / 1e6, (unsigned long long)v.subs, v.wait_ns / 1e6,
              (unsigned long long)v.pipes, v.pipe_ns / 1e6, (unsigned long long)v.pipes_sync, (unsigned long long)v.pipes_fail,
@@ -10961,6 +11112,7 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
     (void)period;
 #endif
     uint64_t now = host_now_ns(), n = ++g_present_n;
+    ohos_frame_intervals(now, n);
     hitch_present(now, n);
     if (vk_lag_capture_on()) nvn_dirty_lag_frame(n + 1);
     probe_frame_end(n);

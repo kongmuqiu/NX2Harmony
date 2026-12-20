@@ -200,7 +200,7 @@ def link(out, args):
 objs = [str(obj_for(s)) for s, _ in jobs]
 link(LIB / "libtotk_ohos.so", ["-Wl,--build-id=sha1", "-Wl,--version-script=" + str(HERE / "libtotk_ohos.map"),
                                "-Wl,--no-undefined", "-Wl,-soname,libtotk_ohos.so", "-Wl,-z,max-page-size=16384",
-                               *objs, str(OPUS_LIB), str(VPX / "lib/libvpx.a"), str(DAV1D / "lib/libdav1d.a"), *LIBCXX, "-lace_napi.z", "-lhilog_ndk.z", "-lohaudio", "-lnative_window", "-lnative_buffer", "-lqos", "-lnative_vsync", "-lohsensor", "-lohvibrator.z", "-lnative_display_manager", "-lbundle_ndk.z", "-lm"])
+                               *objs, str(OPUS_LIB), str(VPX / "lib/libvpx.a"), str(DAV1D / "lib/libdav1d.a"), *LIBCXX, "-lace_napi.z", "-lhilog_ndk.z", "-lohaudio", "-lnative_window", "-lnative_buffer", "-lqos", "-lnative_vsync", "-lohsensor", "-lohvibrator.z", "-lnative_display_manager", "-lbundle_ndk.z", "-lz", "-lm"])
 if a.guest:
     g = a.guest.resolve()
     gobj = OBJ / "guest"

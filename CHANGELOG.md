@@ -4,6 +4,21 @@
 
 版本号格式：主版本.次版本.修订。每个版本注明它能构建的游戏版本（见 `games.tsv`）。
 
+## 尚未发布
+
+## 0.4.0 · 2026-12-20 · 运行时、缓存和桌面工具
+
+沿用 0.3.0 的六款游戏和版本，状态见 `games.tsv`。
+
+- 战国无双 5 会在录制器的命令或控制空间耗尽时请求新空间。仅在同一录制器复用命令存储区时，提前回收已同步回放且不再共享的单次命令记录。
+- 除战国无双 5 的原有流程外，其他五款可按需在本机准备主贴图。马力欧赛车世界和王国之泪支持内嵌贴图，马力欧赛车世界和时之笛支持地形。转换包按切片校验。运行时可以回到原转换路径。
+- 增加本机管线积累、预热和真实游戏帧间隔诊断。电脑端可查看缺失请求的目录统计、比较本机基线和导出汇总。请求完整写入才可见，所有游戏数据都留在玩家设备上。
+- 改善宝可梦 Z-A 宽屏场景的气泡、文字与雷达避让，重新检查字体图集。修正游戏控制帧率时的选项提示。增强选择调试设备、触控释放、前后台恢复和存档导入保护。
+- [预转换、验证和发送方法](docs/local-rendering.zh-CN.md)。版本号代表源码进度，未承诺所有游戏、所有场景都能稳定 30 帧。
+
+- 王国之泪 1.4.3 的桌面适配器会在暂存时将 .nsz 和 .xcz 扩展名统一为小写，原文件名保持不变。无法创建硬链接时，需要为临时副本预留空间。
+- 宽屏说明和提示统一采用严格大于 1% 的判断。
+
 ## 0.3.0 · 2026-12-06 · 新增战国无双 5
 
 - **能一键构建的游戏多了一个，是“优化中”**：**战国无双 5 1.03**（`010089A0117D4000`，更新 `010089A0117D4800` v196608；后端 `sw5_v196608`，文件夹 `backends/SW5`）。用本体的卡带镜像（`.xci`，文件名里要有 `[010089A0117D4000]`）、1.03 更新（`.nsz` 或 `.nsp`，文件名带 `[v196608]` 或不带版本；别的版本会被拒绝，并说出找到的是哪个版本）加 `prod.keys`。`.nsz` 在构建里用 NSZ 带哈希校验的 NCA 转换解压，有 [CORRUPTED] 的 NCA 就失败。有几张卡带镜像时，按卡带里的内容认出原版那张来用，改过的 MOD 卡带不用。系统字体从原版卡带镜像里取（它的更新分区带着全部五个字体 title），也可以从你主机导出的固件或另一张卡带取。它是 Switch 1 游戏，沿用星之卡比的主机层，适配层是 `ksa_v327680` 的子类。只在 20 GB 内存的手机（SGU-AL10）上测试过，战斗中约 30 帧，激烈的战斗里降到约 21 帧；任何手机都能装，内存比测试机少时，构建在签名前提示一句“运行中可能因内存不足闪退”，然后照常构建和安装。`.xcz` 和 eShop 版 `.nsp` / `.nsz` 的本体还不支持。
@@ -69,6 +84,21 @@
 ## English
 
 Versions are major.minor.patch. Each names the game versions it can build (see `games.tsv`).
+
+### Unreleased
+
+### 0.4.0 · 2026-12-20 · Runtime, local caches and desktop tools
+
+The six supported game revisions are unchanged from 0.3.0. See games.tsv for status.
+
+- Samurai Warriors 5 now asks for fresh command and control space when a recorder exhausts a grant. Reclaim completed single-use recordings when the same recorder reuses their backing storage. Retain shared, pending and unsubmitted handles.
+- Extend optional PC texture preparation to the other five titles. Keep Samurai Warriors 5 on its own pipeline. Support extra embedded textures for Mario Kart World and Tears of the Kingdom and terrain for Mario Kart World and Ocarina of Time. Validate the pack index and individual slices and preserve live conversion.
+- Add local pipeline collection, warm-up and real-present interval diagnostics. The desktop app can compare shader request metadata against a local baseline and export counts. Publish requests only after writing the complete file.
+- Improve projected speech panels and glyph atlas refresh in Z-A. Clarify frame-rate settings where the game controls pacing. Improve handset selection, touch release, lifecycle handling and safe save imports.
+- See [local rendering](docs/local-rendering.md) for usage and limits. Performance depends on device and scene.
+
+- The desktop adapter for Tears of the Kingdom 1.4.3 now stages .nsz and .xcz files with lowercase extensions, preserving the original filename. If a hard link is unavailable, it needs space for a temporary copy.
+- The screen layout prompts and documentation now specify the strict 1% threshold.
 
 ### 0.3.0 · 2026-12-06 · Samurai Warriors 5
 

@@ -27,6 +27,9 @@
 enum { TICK_MS = 50 };
 static pthread_mutex_t r_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t r_cv = PTHREAD_COND_INITIALIZER;
+/* Protected by r_mu. Only wake an idle mixer once for a burst. A pulse already
+   in flight consumes the latest values on the next tick, except for quiet(). */
+static int r_idle, r_quiet, r_suppressed;
 static float want[2][4] = {{0, 160, 0, 320}, {0, 160, 0, 320}};   /* r_mu */
 static uint64_t want_at[2];                                       /* r_mu */
 static pthread_once_t r_once = PTHREAD_ONCE_INIT;
@@ -37,15 +40,27 @@ static void *rumble_thread(void *arg) {
     float gain = rumble_gain_parse(getenv("TOTK_RUMBLE_GAIN"));
     const Vibrator_Attribute attr = {.vibratorId = 0, .usage = VIBRATOR_USAGE_MEDIA};
     fprintf(stderr, "[rumble] phone vibrator (gain %.2f)\n", gain);
-    int playing = 0, first = 1;
+    int playing = 0, first = 1, failures = 0, reported = 0;
     pthread_mutex_lock(&r_mu);
     for (;;) {
+        if (r_quiet) failures = 0;
+        r_quiet = 0;
         uint64_t now = runtime_now_ns();
         int a = rumble_amplitude(want[0], want_at[0], now, gain), b = rumble_amplitude(want[1], want_at[1], now, gain);
         int amp = a > b ? a : b;
-        if (!amp) {
-            if (playing) { pthread_mutex_unlock(&r_mu); OH_Vibrator_Cancel(); pthread_mutex_lock(&r_mu); playing = 0; }
+        if (!amp || r_suppressed) {
+            failures = 0;
+            if (playing) {
+                pthread_mutex_unlock(&r_mu);
+                OH_Vibrator_Cancel();
+                pthread_mutex_lock(&r_mu);
+                playing = 0;
+                /* A new request can arrive during Cancel, before cond_wait. */
+                continue;
+            }
+            r_idle = 1;
             pthread_cond_wait(&r_cv, &r_mu);   /* nothing to play: only the game's next value can change that */
+            r_idle = 0;
             continue;
         }
         int on = (amp * TICK_MS + 127) / 255;
@@ -54,16 +69,29 @@ static void *rumble_thread(void *arg) {
         pthread_mutex_unlock(&r_mu);
         int rc = OH_Vibrator_PlayVibration(duration, attr);
         if (first) { fprintf(stderr, "[rumble] first vibration: strength %d of 255, %d ms pulses: %d\n", amp, duration, rc); first = 0; }
-        if (rc == PERMISSION_DENIED || rc == UNSUPPORTED) {
+        if (rc == PERMISSION_DENIED || rc == UNSUPPORTED || rc == PARAMETER_ERROR) {
             fprintf(stderr, "[rumble] the vibrator refused (%d); rumble off\n", rc);
             atomic_store(&rumble_off, 1);
+            if (playing) OH_Vibrator_Cancel();
             return NULL;
         }
         pthread_mutex_lock(&r_mu);
-        playing = 1;
+        /* DEVICE_OPERATION_FAILED can be temporary. Never claim a failed
+           pulse played. Stop retrying this burst after three failed calls. */
+        if (rc == 0) {
+            playing = 1;
+            failures = 0;
+        } else if (!r_quiet && ++failures >= 3) {
+            r_suppressed = 1;
+            if (!reported) {
+                fprintf(stderr, "[rumble] three failed pulses (%d); waiting for a new effect\n", rc);
+                reported = 1;
+            }
+            continue;
+        }
         struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
         until.tv_nsec += TICK_MS * 1000000L; if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
-        while (pthread_cond_timedwait(&r_cv, &r_mu, &until) == 0) {}   /* the game's values arrive every few ms: keep the tick */
+        while (!r_quiet && pthread_cond_timedwait(&r_cv, &r_mu, &until) == 0) {}
     }
     return NULL;
 }
@@ -76,12 +104,29 @@ void runtime_rumble_set(unsigned side, float al, float fl, float ah, float fh) {
     if (side > 1 || atomic_load(&rumble_off)) return;
     pthread_once(&r_once, rumble_start);
     pthread_mutex_lock(&r_mu);
-    want[side][0] = al; want[side][1] = fl; want[side][2] = ah; want[side][3] = fh; want_at[side] = runtime_now_ns();
-    pthread_cond_signal(&r_cv);
+    uint64_t now = runtime_now_ns();
+    if (r_suppressed) {
+        /* Only a release of both sides, a gap, or quiet() ends a failed burst. */
+        unsigned other = 1 - side;
+        int silent = !(al || ah);
+        int other_off = (!want[other][0] && !want[other][2]) || now - want_at[other] >= RUMBLE_STALE_NS;
+        int side_off = (!want[side][0] && !want[side][2]) || now - want_at[side] >= RUMBLE_STALE_NS;
+        if (other_off && (silent || side_off)) r_suppressed = 0;
+    }
+    want[side][0] = al; want[side][1] = fl; want[side][2] = ah; want[side][3] = fh; want_at[side] = now;
+    if (!r_suppressed && r_idle && (al != 0 || ah != 0)) {
+        r_idle = 0;
+        pthread_cond_signal(&r_cv);
+    }
     pthread_mutex_unlock(&r_mu);
 }
 void runtime_feedback_quiet(void) {   /* the page left the foreground: stop now, not after the stale time */
-    pthread_mutex_lock(&r_mu); want_at[0] = want_at[1] = 0; pthread_cond_signal(&r_cv); pthread_mutex_unlock(&r_mu);
+    pthread_mutex_lock(&r_mu);
+    want_at[0] = want_at[1] = 0;
+    r_suppressed = 0;
+    r_quiet = 1;
+    if (!r_idle) pthread_cond_signal(&r_cv);
+    pthread_mutex_unlock(&r_mu);
 }
 
 /* ---- motion ---- */

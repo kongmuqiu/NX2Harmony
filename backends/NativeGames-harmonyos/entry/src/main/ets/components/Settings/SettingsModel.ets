@@ -6,6 +6,7 @@
 // the runtime exports as switchable veneers (native-harmonyos/overlay/runtime/game_patches_v143.c
 // patch_ohos_render_switches).
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 
 export class Choice {
   value: string;
@@ -70,6 +71,12 @@ export const OPTIONS: SettingOption[] = [
   new SettingOption('point_shadows', '渲染', '点光源阴影', 'game',
     [new Choice('game', '游戏'), new Choice('4', '4'), new Choice('2', '2'), new Choice('1', '1')],
     '同时投影的点光源数上限：每个是一组单独的投影绘制', V_143),
+  new SettingOption('bc_learn', '渲染', '补充贴图缓存', 'on',
+    [new Choice('on', '开'), new Choice('off', '关')],
+    '预转换包未覆盖的单、双通道贴图首次转换后保存在本机，最多 96 MiB。关闭后停止读取和写入，不影响存档。'),
+  new SettingOption('pc_bcpack', '渲染', '预转换贴图', 'auto',
+    [new Choice('auto', '自动'), new Choice('off', '关')],
+    '优先读取本机已安装的兼容贴图缓存。未安装、格式不符或校验失败时实时转换。'),
   new SettingOption('bc_etc', '渲染', 'BC 贴图转 ETC2', 'fast',
     [new Choice('fast', '开（快）'), new Choice('quality', '开（高质量）'), new Choice('off', '关')],
     '鸿蒙 GPU 没有 BC 格式：上传时把 BC 颜色贴图实时转成 ETC2（显存和采样带宽回到压缩量级），关则解码成 RGBA8（4–8 倍）'),
@@ -102,11 +109,20 @@ export const OPTIONS: SettingOption[] = [
     [new Choice('1280', '1280'), new Choice('1920', '1920'), new Choice('native', '屏幕原生')], '上屏图像的宽度，开超分时由超分放大'),
   new SettingOption('overlay', '画面', '性能浮窗', 'full',
     [new Choice('off', '关'), new Choice('fps', '帧率'), new Choice('full', '完整')]),
+  new SettingOption('local_pso', '渲染', '管线预热', 'warm',
+    [new Choice('warm', '本机预热'), new Choice('complete', '完整绘制'), new Choice('off', '关')],
+    '在本机记录已成功编译的图形管线，下次启动时预热。完整绘制会等待首次编译，首次进场可能停顿。'),
+  new SettingOption('hitch_log', '画面', '长帧诊断', 'full',
+    [new Choice('full', '跟随完整浮窗'), new Choice('on', '开'), new Choice('off', '关')],
+    '记录较长的渲染帧、等待和管线编译耗时。日志保存在本机，下次启动游戏生效。'),
   new SettingOption('overlay_pos', '画面', '浮窗位置', 'tr',
     [new Choice('tl', '左上'), new Choice('tr', '右上'), new Choice('bl', '左下'), new Choice('br', '右下')]),
   // 操作
   new SettingOption('touch_controls', '操作', '触屏按键', 'auto',
     [new Choice('auto', '连手柄时隐藏'), new Choice('always', '一直显示')], '蓝牙或有线手柄连上后自动隐藏屏幕按键，断开后恢复'),
+  new SettingOption('touch_idle', '操作', '按键闲置淡化', 'off',
+    [new Choice('on', '开'), new Choice('off', '关')],
+    '松开触屏约 3 秒后淡化按键，轻触即可直接操作。下次启动游戏生效。'),
   new SettingOption('touch_layout', '操作', '触屏按键布局', 'custom',
     [new Choice('custom', '游戏定制'), new Choice('standard', '标准手柄')],
     '游戏定制：按这个游戏的动作标好的按键；标准手柄：Switch 原样的 A B X Y、十字键、肩键和 + −（游戏菜单里也能切换）'),
@@ -161,6 +177,9 @@ export const PRESETS: Preset[] = [
 
 export class TotkSettings {
   values: Map<string, string> = new Map<string, string>();
+  loadError: string = '';
+  private loadedText: string | undefined = undefined;
+  private pendingEdits: Map<string, string> = new Map<string, string>();
 
   static dir(filesDir: string): string { return filesDir + '/android'; }
 
@@ -168,9 +187,15 @@ export class TotkSettings {
     const s = new TotkSettings();
     for (const o of OPTIONS) s.values.set(o.key, o.fallback);
     try {
+      TotkSettings.recover(TotkSettings.dir(filesDir));
       const path = TotkSettings.dir(filesDir) + '/settings.json';
       if (fs.accessSync(path)) {
-        const stored = JSON.parse(fs.readTextSync(path)) as Record<string, string>;
+        const text = fs.readTextSync(path);
+        s.loadedText = text;
+        const stored = JSON.parse(text) as Record<string, string>;
+        if (stored === null || typeof stored !== 'object' || Array.isArray(stored)) {
+          throw new Error('设置文件格式有误');
+        }
         for (const o of OPTIONS) {
           let v = stored[o.key];
           if (o.key === 'fps_cap' && (v === '90' || v === '120')) v = '60';   // 90 / 120 are gone: the nearest is 60
@@ -178,17 +203,22 @@ export class TotkSettings {
         }
       }
     } catch (e) {
-      // unreadable settings: the defaults
+      // Defaults may be displayed, but must never silently replace unreadable files.
+      s.loadError = s.loadedText === undefined ? '无法读取原设置，已保留文件，请重试。' :
+        '原设置格式有误，已保留文件。修改选项并保存时会先备份再修复。';
     }
     return s;
   }
 
   get(key: string): string { return this.values.get(key) ?? ''; }
 
-  set(key: string, value: string): void { this.values.set(key, value); }
+  set(key: string, value: string): void {
+    this.values.set(key, value);
+    if (this.loadError.length > 0) this.pendingEdits.set(key, value);
+  }
 
   applyPreset(p: Preset): void {
-    for (let i = 0; i < p.keys.length; i++) this.values.set(p.keys[i], p.values[i]);
+    for (let i = 0; i < p.keys.length; i++) this.set(p.keys[i], p.values[i]);
   }
 
   // The preset whose values all match the current ones (options hidden for this game version are not compared),
@@ -239,6 +269,17 @@ export class TotkSettings {
     const fill = this.get('aspect') === 'fill' && screenHeight > 0 && screenWidth / screenHeight > 16 / 9 + 0.01;
     out.push('TOTK_ASPECT=' + (fill ? Math.round(screenWidth) + ':' + Math.round(screenHeight) : '0'));
     out.push('TOTK_HUD=' + this.get('hud'));   // totk-ohos: edge = the layouts overlay romfs-patches-<W>x<H> when there is one
+    const pipelineMode = this.get('local_pso');
+    out.push('TOTK_OHOS_PSO_MODE=' + pipelineMode);
+    if (pipelineMode === 'complete' || pipelineMode === 'warm') {
+      out.push('TOTK_PSO_COLLECT=1');
+      out.push('TOTK_PSO_PREWARM=1');
+      if (pipelineMode === 'complete') out.push('TOTK_PSO_PREDICT=1');
+    }
+    const hitch = this.get('hitch_log');
+    out.push('TOTK_VK_HITCH=' + (hitch === 'on' || (hitch === 'full' && this.get('overlay') === 'full') ? '1' : '0'));
+    out.push('TOTK_OHOS_BCPACK=' + (this.get('pc_bcpack') === 'off' ? '0' : '1'));
+    out.push('TOTK_OHOS_BC_LEARN=' + (this.get('bc_learn') === 'on' ? '1' : '0'));
     out.push('TOTK_OVERLAY=' + this.get('overlay'));
     out.push('TOTK_OVERLAY_POS=' + this.get('overlay_pos'));
     const look = this.get('look_speed');
@@ -267,18 +308,125 @@ export class TotkSettings {
     return true;
   }
 
+  // A start action saves even when the user changed nothing. After a failed
+  // load, re-read the actual pair and merge only explicit user changes.
+  private retryLoad(filesDir: string): string | undefined {
+    if (this.loadError.length === 0) return undefined;
+    const latest = TotkSettings.load(filesDir);
+    if (latest.loadError.length === 0) {
+      this.pendingEdits.forEach((v: string, k: string) => { latest.values.set(k, v); });
+      this.values = latest.values;
+      this.loadError = '';
+      const keepText = this.pendingEdits.size === 0 ? latest.loadedText : undefined;
+      this.pendingEdits.clear();
+      return keepText;
+    }
+    const sameInvalid = latest.loadedText !== undefined && latest.loadedText === this.loadedText;
+    this.loadError = latest.loadError;
+    this.loadedText = latest.loadedText;
+    if (!sameInvalid || this.pendingEdits.size === 0) throw new Error(this.loadError);
+
+    // The same malformed document was read twice and the user made a choice.
+    // A failed backup or a file that changed since the read must stop repair.
+    const path = TotkSettings.dir(filesDir) + '/settings.json';
+    const backup = path + '.invalid-' + Date.now().toString();
+    if (fs.accessSync(backup)) throw new Error('设置备份文件已存在，请重试。');
+    fs.copyFileSync(path, backup);
+    if (fs.readTextSync(backup) !== latest.loadedText) throw new Error('设置文件已变化，请重新读取。');
+    return undefined;
+  }
+
   save(filesDir: string, screenWidth: number, screenHeight: number = 0): void {
+    const keepText = this.retryLoad(filesDir);
     const dir = TotkSettings.dir(filesDir);
     if (!fs.accessSync(dir)) fs.mkdirSync(dir);
     const obj: Record<string, string> = {};
     this.values.forEach((v: string, k: string) => { obj[k] = v; });
-    TotkSettings.writeText(dir + '/settings.json', JSON.stringify(obj, null, 1) + '\n');
-    TotkSettings.writeText(dir + '/env.txt', this.envLines(screenWidth, screenHeight).join('\n') + '\n');
+    const settings = keepText ?? (JSON.stringify(obj, null, 1) + '\n');
+    const env = this.envLines(screenWidth, screenHeight).join('\n') + '\n';
+    const a = dir + '/settings.json';
+    const b = dir + '/env.txt';
+    const pending = dir + '/.nx2-settings.pending';
+    TotkSettings.recover(dir);
+    TotkSettings.clean(dir);
+    const hadA = fs.accessSync(a);
+    const hadB = fs.accessSync(b);
+    try {
+      // Both new files are complete before either live file is moved. The
+      // marker records which originals existed, including on the first save.
+      TotkSettings.writeText(a + '.nx2-new', settings);
+      TotkSettings.writeText(b + '.nx2-new', env);
+      TotkSettings.writeText(pending + '.tmp', (hadA ? '1' : '0') + (hadB ? '1' : '0'));
+      fs.renameSync(pending + '.tmp', pending);
+      if (hadA) fs.renameSync(a, a + '.nx2-old');
+      if (hadB) fs.renameSync(b, b + '.nx2-old');
+      fs.renameSync(a + '.nx2-new', a);
+      fs.renameSync(b + '.nx2-new', b);
+      fs.unlinkSync(pending);
+      this.loadError = '';
+      this.loadedText = undefined;
+      this.pendingEdits.clear();
+    } catch (e) {
+      // A failed rollback must leave the marker and any remaining backups
+      // intact. The next load or save will retry it before using the pair.
+      TotkSettings.recover(dir);
+      TotkSettings.clean(dir);
+      throw e as Error;
+    }
+    try {
+      TotkSettings.clean(dir);
+    } catch (e) {
+      // The pair is committed. A leftover backup can be removed on the next save.
+    }
   }
 
+  private static remove(path: string): void {
+    if (fs.accessSync(path)) fs.unlinkSync(path);
+  }
+
+  private static clean(dir: string): void {
+    for (const name of ['/settings.json', '/env.txt']) {
+      TotkSettings.remove(dir + name + '.nx2-new');
+      TotkSettings.remove(dir + name + '.nx2-old');
+    }
+    TotkSettings.remove(dir + '/.nx2-settings.pending.tmp');
+  }
+
+  private static restoreFile(path: string, existed: boolean): void {
+    if (!existed) {
+      TotkSettings.remove(path);
+    } else if (fs.accessSync(path + '.nx2-old')) {
+      TotkSettings.remove(path);
+      fs.renameSync(path + '.nx2-old', path);
+    }
+  }
+
+  private static recover(dir: string): void {
+    const pending = dir + '/.nx2-settings.pending';
+    if (!fs.accessSync(pending)) return;
+    const state = fs.readTextSync(pending);
+    if (!/^[01]{2}$/.test(state)) throw new Error('无法确认设置文件的保存状态');
+    TotkSettings.restoreFile(dir + '/settings.json', state.charAt(0) === '1');
+    TotkSettings.restoreFile(dir + '/env.txt', state.charAt(1) === '1');
+    fs.unlinkSync(pending);
+  }
+
+  // Called only for freshly cleared private staging paths. Work in bytes so a
+  // short write inside a UTF-8 character never changes its encoding.
   private static writeText(path: string, text: string): void {
-    const f = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-    fs.writeSync(f.fd, text);
-    fs.closeSync(f);
+    const bytes: Uint8Array = new util.TextEncoder().encodeInto(text);
+    const f = fs.openSync(path, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE);
+    try {
+      let done = 0;
+      while (done < bytes.byteLength) {
+        const part = bytes.buffer.slice(bytes.byteOffset + done, bytes.byteOffset + bytes.byteLength);
+        const n = fs.writeSync(f.fd, part);
+        if (n <= 0 || n > part.byteLength) throw new Error('设置文件写入不完整');
+        done += n;
+      }
+      fs.fsyncSync(f.fd);
+    } finally {
+      fs.closeSync(f);
+    }
   }
 }

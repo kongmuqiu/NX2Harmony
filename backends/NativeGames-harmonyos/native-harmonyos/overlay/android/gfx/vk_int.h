@@ -105,6 +105,7 @@ extern int g_hitch_on;
     X(pipes) X(pipes_sync) X(pipe_ns) X(pipes_fail) X(pipe_skips) X(pipe_bounds) X(pipe_retries) \
     X(shloads) X(shbytes) X(vlists) X(sreq) X(dpools) X(chunks) X(cpu_steps) \
     X(idles) X(idle_ns) X(idle_fin) X(idle_flush) X(idle_pool) X(inval) X(inval_ns) X(wb) X(wb_bytes) \
+    X(bcstage_ns) X(bcstage_bytes) X(bcstage_slices) \
     X(subs) X(replay_ns) X(wait_ns) X(gwaits) X(gwait_ns) X(comp_ns) X(wake_ns)
 typedef struct {
 #define HK_FIELD(name) _Atomic uint64_t name;

@@ -1,0 +1,61 @@
+# Local texture preparation and pipeline warm-up
+
+These tools work with the player's existing prepared files. They never fetch or distribute game content. Use the app and backend sources from the same revision.
+
+## Pick a cache
+
+| Game | Parameter | Available packs |
+| --- | --- | --- |
+| Pokémon Legends Z-A | `za` | Main. The optional Rust bridge runs on the PC. |
+| Tears of the Kingdom | `totk` | Main, including TexToGo, and extra embedded textures. |
+| Ocarina of Time | `oot` | Main and terrain. Terrain uses lossless storage compression. |
+| Mario Kart World | `mkw` | Main, extra and terrain. |
+| Kirby Star Allies | `ksa` | Main. |
+| Samurai Warriors 5 | `sw5` | The normal build already prepares and installs its own validated texture pack. |
+
+A cache moves supported BC decoding and ETC2 encoding off the phone. The renderer keeps its live path for missing, unsupported or invalid slices. Texture caches do not remove scene geometry, lighting or memory bandwidth costs. A stationary frame counter is inadequate for evaluating playability.
+
+## Run from the project root
+
+Use the local `nativegames-tools:1` image, all six backend source trees, the pinned upstream and the corresponding game's prepared image. In a matching packaged build use `nx2h.exe` in place of `python nx2h.py`. Containers run locally with networking disabled.
+
+```powershell
+python nx2h.py textures --game mkw --part all
+python nx2h.py textures --game mkw --part extra --sample 20
+python nx2h.py textures --game mkw --part extra --prepare --workers 6
+python nx2h.py textures --game mkw --part extra --verify
+python nx2h.py textures --game mkw --part extra --send
+```
+
+- Without an action, the command lists local status. The default selection is `main`. Use `extra`, `terrain` or `all` where applicable. Each pack is processed separately. A sample processes a small batch, including any work already queued, then removes it without publishing.
+- By default the command uses the configured backend's prepared image. To select a prepared folder explicitly, use `--source` with a folder containing `romfs.bin` and `index.json`. The upstream option `--upstream` must point at the pinned checkout.
+- Large packs need tens of GiB of free workspace during preparation. Keep the output and its JSON receipt together under the local work folder in `texture-cache/<version namespace>/`. A new build stops if an output already exists.
+- Start the installed title once, then exit the game before sending. The tool checks for a unique device, a unique matching installation and the expected version namespace. It stages the file privately, compares a full SHA-256 digest on the device and only then sends a completion marker. At first cache use, the app checks the old and new headers and validates the complete index before switching. If interrupted after the data arrived, repeat the command to finish sending the marker.
+- For an update, keep the previous pack and receipt in a separate local folder. Build the new pack and supply `--previous <old-file>` with `--send` for that one part. The old file must match the existing device file byte for byte. Allow space for both copies. A different or unfinished staging file is never overwritten. Keep saves and existing app data in place.
+- Disable the prepared texture option in the renderer settings to return to live conversion. This preserves local files.
+
+For Z-A only, install a 64-bit MSVC Rust toolchain with C++ build tools, then prepare the locked open-source dependencies once.
+
+```powershell
+cargo fetch --locked --manifest-path backends/SW5/native-harmonyos/tools/texture_cache/onepack/Cargo.toml
+python nx2h.py textures --game za --sample 16
+```
+
+The bridge is built with `--locked --offline` in temporary storage. Rust is optional for a regular game build.
+
+## Shader review
+
+The desktop review page and `nx2h shaders` use directory metadata. They never read or upload the contents of shader requests. A candidate is a name absent from the selected revision's extension list and local loose pairs. A packed seed might already cover it. When no extension list exists the tool reports counts only. Timestamps help triage new candidates but do not prove missing coverage.
+
+```powershell
+python nx2h.py shaders --json
+python nx2h.py shaders --save-baseline
+python nx2h.py shaders --game oot
+python nx2h.py shaders --clear-baseline
+```
+
+An explicit baseline stores local salted tags scoped to device, application and revision. Scans never replace it. Clearing it leaves the phone unchanged. Summaries omit raw names, request data, signed package identifiers and device addresses. Keep caches, shader requests, saves, game icons, game data and builds private.
+
+Where supported, local pipeline warm-up reuses previously encountered, reconstructible states. A new area can still create pipelines. Compare first visits with repeat visits and test long sessions. Measure running, racing and combat with actual game presents. Exclude stationary screens, menus and animation interpolation from gameplay claims. Review long frames, skipped draws and visual correctness in addition to averages.
+
+The additional host regression checks run on Linux with GCC, Python and zlib development files via `python3 -I -B tests/native/run.py`. They use synthetic inputs.

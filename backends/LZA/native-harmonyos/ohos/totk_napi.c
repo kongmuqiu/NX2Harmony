@@ -40,7 +40,9 @@ extern int totk_host_main(int argc, char **argv);
 #define GAME_DATA_DIR "game"
 #endif
 
-static atomic_int started;
+enum { TOTK_START_IDLE, TOTK_START_BUSY, TOTK_START_OK, TOTK_START_FAILED };
+static atomic_int start_state = TOTK_START_IDLE;
+static const char *start_error;   /* immutable string published by the store of TOTK_START_FAILED */
 static char work_dir[1024];
 
 /* Each loaded module's TLS block on this thread, relative to the thread pointer (musl fills dlpi_tls_data for the
@@ -141,8 +143,7 @@ __attribute__((weak)) void ohos_feedback_start(void);
 __attribute__((weak)) void vk_profile_dump_at_start(void);   /* TOTK_VK_PROFILE (android/gfx/vk_profile.inc; Vulkan build) */
 
 /* 0 when the runtime thread was started, else a message. */
-__attribute__((visibility("default"))) const char *totk_ohos_start(const char *files_dir) {
-    if (atomic_exchange(&started, 1)) return "already started";
+static const char *totk_start_once(const char *files_dir) {
     char path[1200];
     if (snprintf(work_dir, sizeof work_dir, "%s/android", files_dir) >= (int)sizeof work_dir) return "files path too long";
     if (mkdir(work_dir, 0770) && errno != EEXIST) return "cannot create the android work folder";
@@ -238,10 +239,9 @@ __attribute__((visibility("default"))) const char *totk_ohos_start(const char *f
        draws on entering the world); after one skipped submission the pipeline is built synchronously instead (the
        reference waits 90). The pipeline cache keeps them, so the stall is once per pipeline. */
     setenv("TOTK_VK_PIPE_WAIT_MAX", "1", 0);
-    /* Defaults the reference only turns on for __ANDROID__ (this target is not): parallel recording (vk_record.c, two
-       recorder workers: the walker alone spent 70-85 ms a frame recording in the cave) and asynchronous preemption of
-       the virtual cores (threads.c: without it a save loading into the overworld can hang for good). */
-    setenv("TOTK_VK_REC_THREADS", "2", 0);
+    /* Small transform feedback passes frequently end the command stream
+       in the city. Keep a single recording owner to avoid repeated tile flushes. */
+    setenv("TOTK_VK_REC_THREADS", "0", 0);
     /* Texture-upload staging comes from the 8 submission slots' arenas, and without a cap each slot keeps its high-water
        for the session (nvn_vk.c arena_retain_cap): 2.0-2.7 GB after a few area loads on this phone, on top of the pools
        and images, and the system killed the game (signal 9) while the GPU driver purged regions of a 5.8-6.0 GB total.
@@ -300,6 +300,21 @@ __attribute__((visibility("default"))) const char *totk_ohos_start(const char *f
     if (rc) return "cannot create the runtime thread";
     pthread_detach(t);
     return 0;
+}
+
+/* Initialization changes process state. Keep a failure until process restart, and never
+   wait here: a callback may re-enter start on the very thread performing initialization. */
+__attribute__((visibility("default"))) const char *totk_ohos_start(const char *files_dir) {
+    int expected = TOTK_START_IDLE;
+    if (!atomic_compare_exchange_strong(&start_state, &expected, TOTK_START_BUSY)) {
+        if (expected == TOTK_START_OK) return "already started";
+        if (expected == TOTK_START_FAILED) return start_error;
+        return "start in progress";
+    }
+    const char *error = totk_start_once(files_dir);
+    if (error) start_error = error;
+    atomic_store(&start_state, error ? TOTK_START_FAILED : TOTK_START_OK);
+    return error;
 }
 
 static napi_value Start(napi_env env, napi_callback_info info) {
@@ -400,6 +415,7 @@ __attribute__((weak)) void totk_ohos_pad_key(int bit, int down);
 __attribute__((weak)) int totk_ohos_gamepad_status(char *name, size_t cap);
 __attribute__((weak)) void ohos_feedback_foreground(int on);
 __attribute__((weak)) void ohos_gamepad_clear(void);
+__attribute__((weak)) void totk_ohos_touch_foreground(int on);
 /* setPadKey(bit, down): a controller key the game page receives itself (Select / View as Minus, bit 11). */
 static napi_value SetPadKey(napi_env env, napi_callback_info info) {
     size_t argc = 2; napi_value argv[2]; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
@@ -438,11 +454,17 @@ static napi_value BootStatus(napi_env env, napi_callback_info info) {
 static napi_value SetForeground(napi_env env, napi_callback_info info) {
     size_t argc = 1; napi_value argv[1]; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     bool on = true; if (argc >= 1) napi_get_value_bool(env, argv[0], &on);
+    if (totk_ohos_touch_foreground) totk_ohos_touch_foreground(on);
     if (!on && ohos_gamepad_clear) ohos_gamepad_clear();
     if (ohos_feedback_foreground) ohos_feedback_foreground(on);
     return undefined(env);
 }
-static napi_value IsStarted(napi_env env, napi_callback_info info) { (void)info; return boolean(env, atomic_load(&started)); }
+static napi_value IsStarted(napi_env env, napi_callback_info info) {
+    (void)info;
+    /* SavesPanel blocks imports and restores throughout initialization. */
+    int state = atomic_load(&start_state);
+    return boolean(env, state == TOTK_START_BUSY || state == TOTK_START_OK);
+}
 
 /* The game's keyboard (frontend_ohos.c runtime_front_text_input): onTextInput(callback) registers the page's dialog;
    each request reaches it as { serial, prompt, initial, maxLength, minLength, digitsOnly, secure } on the ArkTS

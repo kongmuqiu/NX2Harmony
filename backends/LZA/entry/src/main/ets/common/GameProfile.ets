@@ -1,7 +1,6 @@
 // What differs between the games this shell runs: names, colours, where the game data lies and the on-screen keys.
 // Everything else in ets/ is the same in every game's project.
 import { KeySpec } from '../components/Controls/KeySpec';
-import { STANDARD_KEYS } from '../components/Controls/StandardKeys';
 
 export class GameProfile {
   static readonly title: string = '宝可梦传说 Z-A';
@@ -21,14 +20,34 @@ export class GameProfile {
   static readonly saveZip: string = 'Z-A saves';
 }
 
-// Pokémon Legends: Z-A uses the whole pad: its own layout is the Switch's (components/Controls/StandardKeys.ets).
-export const ACTION_KEYS: KeySpec[] = STANDARD_KEYS;
+// Adventure layout. The game owns the action mapping; keep all sixteen
+// controller bits identical to StandardKeys. The two stick clicks are above
+// the dialogue band. The secondary captions describe exploration controls.
+export const ACTION_KEYS: KeySpec[] = [
+  new KeySpec('ZL 锁定', '', 256, 0.060, 0.112, 1.06, '#C1AEFF'),
+  new KeySpec('L 回正', '', 64, 0.163, 0.112, 0.94, '#A6B8D1'),
+  new KeySpec('上', 'dpad_up', 8192, 0.128, 0.267, 0.82),
+  new KeySpec('左', 'dpad_left', 4096, 0.049, 0.401, 0.82),
+  new KeySpec('右', 'dpad_right', 16384, 0.207, 0.401, 0.82),
+  new KeySpec('下', 'dpad_down', 32768, 0.128, 0.535, 0.82),
+  new KeySpec('L3 蹲下', '', 16, 0.292, 0.669, 0.84),
+  new KeySpec('R3 进化', '', 32, 0.724, 0.687, 0.84),
+  new KeySpec('ZR 投球', '', 512, 0.842, 0.234, 1.02, '#FFC6A8'),
+  new KeySpec('R', '', 128, 0.945, 0.234, 0.93, '#A6B8D1'),
+  new KeySpec('X 菜单', '', 4, 0.852, 0.391, 0.98, '#87ACFF'),
+  new KeySpec('Y 翻滚', '', 8, 0.764, 0.521, 0.98, '#60DCBF'),
+  new KeySpec('A 互动', '', 1, 0.940, 0.521, 1.08, '#FF819F'),
+  new KeySpec('B 冲刺', '', 2, 0.852, 0.693, 1.00, '#FFCE68'),
+  new KeySpec('− 拍照', '', 2048, 0.362, 0.085, 0.82, '#A6B8D1', 1.49),
+  new KeySpec('+ 地图', '', 1024, 0.638, 0.085, 0.82, '#A6B8D1', 1.49)
+];
 
-// Shown while the game loads, one at a time.
+// Short tips for the actions available on this port.
 export const TIPS: string[] = [
-  '游戏中点屏幕顶部中间的小标签（或用返回手势）打开游戏菜单：继续、设置、触屏按键、视角操作',
-  '连接手柄后触屏按键会自动隐藏；在游戏菜单里可以强制显示',
-  '每次开始游戏前都会自动备份存档，在“存档”页可以恢复',
-  '“设置”里的预设可以一键切换流畅、均衡、画质、高帧率',
-  '划屏视角：在屏幕右侧滑动转动镜头；也可以在游戏菜单里改成双摇杆',
+  '探索时按 A 互动，按 B 冲刺，按 Y 翻滚，按 X 打开主菜单。',
+  '按住 ZL 锁定目标，战斗时用 A、B、X、Y 选择对应招式。',
+  '按住 ZR 瞄准，松开投球。方向键左右切换，上键派出，下键收回。',
+  '右侧空白处滑动可转动镜头，按 L 回正。顶部菜单可切换到双摇杆。',
+  '首次进入时在游戏内选语言。已有进度的语言跟随存档。',
+  '按键挡住画面时，点顶部标签切换触屏显示，也可以换回标准手柄布局。'
 ];

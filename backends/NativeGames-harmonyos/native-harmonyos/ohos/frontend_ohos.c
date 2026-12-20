@@ -178,8 +178,11 @@ static int android_display_vsync_start(void) {
 static pthread_mutex_t pad_mu = PTHREAD_MUTEX_INITIALIZER;
 static RuntimeGamepadState pad;
 void runtime_gamepad_start(void) {}
+static void touch_clear_locked(void);
 void runtime_gamepad_clear(void) {
-    pthread_mutex_lock(&pad_mu); uint64_t c = pad.connected; memset(&pad, 0, sizeof pad); pad.connected = (int)c; pthread_mutex_unlock(&pad_mu);
+    pthread_mutex_lock(&pad_mu);
+    touch_clear_locked();
+    pthread_mutex_unlock(&pad_mu);
     ohos_gamepad_clear();
 }
 /* Swipe camera (components/Controls/SwipeLook.ets, addTouchLook). A stick is a turning speed, so mapping finger
@@ -248,6 +251,24 @@ __attribute__((visibility("hidden"))) void totk_ohos_pad(uint64_t buttons, int32
 #define TOUCH_MAX 16
 static struct { int used, id, stick; unsigned epoch; uint64_t mask; float x, y; } touches[TOUCH_MAX];
 static unsigned touch_epoch = 1;
+static int touch_active = 1;
+/* Clear the sources as well as their merged output. An old Up/Move must not
+   release a reused id or revive a held button on the next merge. */
+static void touch_clear_locked(void) {
+    int connected = pad.connected;
+    memset(&pad, 0, sizeof pad);
+    pad.connected = connected;
+    memset(touches, 0, sizeof touches);
+    memset(&look, 0, sizeof look);
+    look.id = -1;
+    if (++touch_epoch == 0) touch_epoch = 1;   /* 0 is reserved for inactive input */
+}
+__attribute__((visibility("hidden"))) void totk_ohos_touch_foreground(int on) {
+    pthread_mutex_lock(&pad_mu);
+    if (!on && touch_active) touch_clear_locked();
+    touch_active = !!on;
+    pthread_mutex_unlock(&pad_mu);
+}
 static int32_t touch_axis(float v) { if (v > 1) v = 1; if (v < -1) v = -1; return (int32_t)(v * 32767.0f); }
 static void touch_merge_locked(void) {
     uint64_t b = 0; float s[2][2] = {{0, 0}, {0, 0}};
@@ -259,13 +280,13 @@ static void touch_merge_locked(void) {
     pad.connected = 1;
 }
 static int touch_slot_locked(int id, unsigned epoch, int create) {
-    if (epoch != touch_epoch) return -1;
+    if (!touch_active || id < 0 || epoch != touch_epoch) return -1;
     for (int i = 0; i < TOUCH_MAX; i++) if (touches[i].used && touches[i].id == id) return i;
     if (!create) return -1;
     for (int i = 0; i < TOUCH_MAX; i++) if (!touches[i].used) { memset(&touches[i], 0, sizeof touches[i]); touches[i].used = 1; touches[i].id = id; touches[i].epoch = epoch; touches[i].stick = -1; return i; }
     return -1;
 }
-__attribute__((visibility("hidden"))) unsigned totk_ohos_touch_epoch(void) { pthread_mutex_lock(&pad_mu); unsigned e = touch_epoch; pthread_mutex_unlock(&pad_mu); return e; }
+__attribute__((visibility("hidden"))) unsigned totk_ohos_touch_epoch(void) { pthread_mutex_lock(&pad_mu); unsigned e = touch_active ? touch_epoch : 0; pthread_mutex_unlock(&pad_mu); return e; }
 __attribute__((visibility("hidden"))) int totk_ohos_touch_button(int id, uint64_t mask, int down, unsigned epoch) {
     pthread_mutex_lock(&pad_mu);
     int i = touch_slot_locked(id, epoch, down);
@@ -275,7 +296,7 @@ __attribute__((visibility("hidden"))) int totk_ohos_touch_button(int id, uint64_
 }
 __attribute__((visibility("hidden"))) int totk_ohos_touch_stick(int id, int side, float x, float y, unsigned epoch) {
     pthread_mutex_lock(&pad_mu);
-    int i = side == 0 || side == 1 ? touch_slot_locked(id, epoch, 1) : -1;
+    int i = (side == 0 || side == 1) && isfinite(x) && isfinite(y) ? touch_slot_locked(id, epoch, 1) : -1;
     if (i >= 0) { touches[i].stick = side; touches[i].mask = 0; touches[i].x = x; touches[i].y = y; touch_merge_locked(); }
     pthread_mutex_unlock(&pad_mu);
     return i >= 0;
@@ -283,7 +304,7 @@ __attribute__((visibility("hidden"))) int totk_ohos_touch_stick(int id, int side
 __attribute__((visibility("hidden"))) int totk_ohos_touch_look(int id, float dx, float dy, unsigned epoch) {
     if (!isfinite(dx) || !isfinite(dy)) return 0;
     pthread_mutex_lock(&pad_mu);
-    int ok = epoch == touch_epoch;
+    int ok = touch_active && id >= 0 && epoch == touch_epoch;
     if (ok) {
         look_config();
         if (look.id != id || look.epoch != epoch) { look.id = id; look.epoch = epoch; }
@@ -296,7 +317,7 @@ __attribute__((visibility("hidden"))) int totk_ohos_touch_look(int id, float dx,
 }
 __attribute__((visibility("hidden"))) int totk_ohos_touch_release(int id, unsigned epoch, int cancel) {
     pthread_mutex_lock(&pad_mu);
-    if (id == look.id && epoch == look.epoch) {   /* the swipe finger lifted: the last bit of its distance still turns */
+    if (id >= 0 && id == look.id && epoch == look.epoch) {   /* the swipe finger lifted: the last bit of its distance still turns */
         look.id = -1;
         if (cancel) { look.pending[0] = look.pending[1] = 0; look.out[0] = look.out[1] = 0; }
         pthread_mutex_unlock(&pad_mu);

@@ -1625,8 +1625,14 @@ static int bc_live(void *ctx, uint8_t *out) {
 static int bc_convert_slice(int fmt, int etc, int e5, int bpp, const uint8_t *blocks, size_t pitch, uint32_t w, uint32_t h,
                             uint8_t *out, size_t out_bytes, const uint64_t *hash, const bcpk_why *why) {
     bc_live_job j = {fmt, etc, e5, bpp, blocks, pitch, w, h};
-    if (!bcpk_use()) return bc_live(&j, out);
-    return bcpk_slice(fmt, bcpk_kind(fmt, etc, e5), w, h, blocks, pitch, out, out_bytes, hash, why, bc_live, &j);
+    uint64_t bc_begin = g_hitch_on ? host_now_ns() : 0;
+    int status = !bcpk_use() ? bc_live(&j, out)
+               : bcpk_slice(fmt, bcpk_kind(fmt, etc, e5), w, h, blocks, pitch, out, out_bytes, hash, why, bc_live, &j);
+    if (bc_begin) {
+        HK_ADD(bcstage_ns,host_now_ns()-bc_begin);
+        HK_ADD(bcstage_bytes,out_bytes); HK_ADD(bcstage_slices,1);
+    }
+    return status;
 }
 /* SW5: a copy's nz slices through the pack (bcpk_use). Each slice's block rows are read once from the staging pool, which
    is mapped uncached (nvn_vk.c back_pool: ~0.3-1.4 GB/s), into cached scratch memory and hashed on the way (vk_bcpack.h

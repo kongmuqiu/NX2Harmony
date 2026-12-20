@@ -10,7 +10,7 @@
            read); the shared fonts come from nx2h/fonts.py (firmware beside the keys, else a card image), not from
            prepare_v143.py's own fonts step; a guest step the script takes for done while its last part is missing
            runs prepare_guest.py v143 again
-  screen   the phone's screen (hidumper's screen[0], or nx2h build --screen): wider than 16:9, the patches step also
+  screen   the phone's screen (hidumper's screen[0], or nx2h build --screen): over 1% wider than 16:9, the patches step also
            makes romfs-patches-<W>x<H> (--aspect), the UI laid out for it with the HUD at the screen's edges; the app
            picks that overlay by its own screen (totk_napi.c) and turns its UI squeeze off
   libs     prepare_v143.py --only libs (build_ohos.py is incremental)
@@ -102,11 +102,11 @@ class Backend(BaseBackend):
                               "也可以用 --screen 宽x高 指定")
                 return None
         w, h = size
-        if w * 9 <= h * 16 * 1.01:
-            self.ev.say(f"    屏幕 {w}×{h}（{where}）没有比 16:9 宽出 1% 以上，用游戏自己的界面布局")
+        if w * 900 <= h * 1616:  # Match prepare_v143.py's strict 1% threshold using integer pixels.
+            self.ev.say(f"    屏幕 {w}×{h}（{where}）沿用原界面布局，宽高比相对 16:9 的增幅未超过 1%")
         else:
             self._wide = (w, h)
-            self.ev.say(f"    屏幕 {w}×{h}（{where}）比 16:9 宽：按它生成界面布局，HUD 贴到屏幕两边（设置“画面”里可改成居中 16:9）")
+            self.ev.say(f"    屏幕 {w}×{h}（{where}）的宽高比相对 16:9 增幅超过 1%，按屏幕生成界面布局，HUD 贴到两边（可在“画面”里改为居中 16:9）")
         return self._wide
 
     # ---------- inputs ----------
@@ -181,6 +181,12 @@ class Backend(BaseBackend):
             if shown and not self.ev.json:
                 print()
 
+    @staticmethod
+    def _stage_name(src: Path) -> str:
+        """Only compressed inputs need a lowercase suffix on the case-sensitive side of the mount."""
+        suffix = src.suffix.lower()
+        return src.with_suffix(suffix).name if suffix in (".nsz", ".xcz") else src.name
+
     def _stage(self, kind: str, src: Path):
         """A folder holding only this file (prepare_v143.py takes folders and mounts them into its containers, so a file
         path cannot go in): the file's own folder when the backend would take this file from it (prepare_v143.base_file
@@ -190,17 +196,24 @@ class Backend(BaseBackend):
         folder beside the file; else (another drive, a network or VM shared folder, exFAT: no hard link) a copy with
         progress in the first of the first two places with room for it. None (said why): none of these."""
         src = Path(src)
+        name = self._stage_name(src)
         own = src.suffix.lower()[1:]
         rank = self.BASE_KINDS.index(own) if own in self.BASE_KINDS else len(self.BASE_KINDS) - 1
         kinds = {"." + k for k in self.BASE_KINDS[:rank + 1]} if kind == "base" else {".nsz"}
-        if [p.name for p in src.parent.iterdir() if p.is_file() and p.suffix.lower() in kinds] == [src.name]:
+        if name == src.name and [p.name for p in src.parent.iterdir()
+                                 if p.is_file() and p.suffix.lower() in kinds] == [src.name]:
             return src.parent
+        # A manually selected file can itself be inside a stale staging folder.
+        # Never clear its parent, including through a directory junction.
         places = self._stage_dirs(kind, src)
+        parent = src.parent.resolve()
         for d in places:
-            dst = d / src.name
+            dst = d / name
             try:
+                if d.resolve() == parent:
+                    continue
                 d.mkdir(parents=True, exist_ok=True)
-                self._clear(d, src.name)
+                self._clear(d, name)
                 if dst.exists() and not self._same(src, dst):
                     dst.unlink()
                 if not dst.exists():
@@ -210,22 +223,24 @@ class Backend(BaseBackend):
                 continue
         size = src.stat().st_size
         for d in places[:2]:
-            dst = d / src.name
+            dst = d / name
             try:
+                if d.resolve() == parent:
+                    continue
                 d.mkdir(parents=True, exist_ok=True)
                 if dst.exists() and self._same(src, dst):
                     return d
                 self._clear(d, "")
                 if shutil.disk_usage(str(d)).free < size + (1 << 30):
                     continue
-                self.ev.say(f"    {src.parent} 里还有别的游戏文件，又建不了硬链接：复制 {src.name} 到 {d}"
+                self.ev.say(f"    无法创建硬链接，临时复制 {src.name} 到 {d}"
                             f"（{size / 2**30:.1f} GB，用完就删）")
                 self._copy(src, dst)
                 return d
             except OSError as e:
                 self.ev.say(f"    复制到 {d} 失败：{e}")
-        self.ev.red(f"{src.parent} 里还有别的游戏文件，建不了硬链接，也没有 {size / 2**30:.1f} GB 空位复制："
-                    f"把 {src.name} 单独放进一个文件夹再试")
+        self.ev.red(f"无法在暂存目录创建硬链接或复制 {src.name}。请检查写入权限，并为临时副本预留"
+                    f" {size / 2**30 + 1:.1f} GB 空间后重试")
         return None
 
     def _unstage(self, kind: str, src) -> None:
@@ -241,7 +256,8 @@ class Backend(BaseBackend):
                 for f in d.iterdir():
                     if not f.is_file():
                         continue
-                    copy = f.name == src.name and src.is_file() and not os.path.samefile(src, f) and self._same(src, f)
+                    copy = (f.name in (src.name, self._stage_name(src)) and src.is_file()
+                            and not os.path.samefile(src, f) and self._same(src, f))
                     if f.stat().st_nlink > 1 or copy:
                         f.unlink()
                 d.rmdir()

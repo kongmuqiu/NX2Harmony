@@ -2,6 +2,10 @@
 
     nx2h setup [--fix]                  check this PC and the phone; --fix installs what winget can
     nx2h scan <folder>...               which games and versions the folders hold, and what each still needs
+    nx2h textures --game <slug> [--part main|extra|terrain|all] [--sample N | --prepare | --verify | --send]
+                                        build or check optional local texture caches for a prepared game
+    nx2h shaders [--game <slug>] [--json] [--save-baseline | --clear-baseline]
+                                        read-only request metadata from a connected phone, never game files
     nx2h build [<folder>...] [-k <folder with prod.keys>] [--game <title id>] [--no-install] [--progress json]
                [--screen <width>x<height>]
                                         prepare, build the signed HAP, install it and send the game data; the game's
@@ -240,6 +244,72 @@ def utf8_output() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
+def _show_count(n) -> str:
+    return "未核对" if n is None else str(n)
+
+
+def cmd_shaders(a) -> int:
+    import json
+    from .shader_review import ScanError, scan as read_requests
+    from .shader_store import History, StoreError
+    history = History()
+
+    def emit(payload: dict, text: str) -> None:
+        print(json.dumps(payload, ensure_ascii=False, indent=2) if a.json else text)
+
+    try:
+        if a.clear_baseline:
+            if a.game:
+                raise StoreError("清除基线会作用于本机所有游戏，请移除 --game 再确认。")
+            removed = history.clear()
+            emit({"cleared": removed}, f"已清除本机的 {removed} 份基线，未改动手机。")
+            return 0
+        snapshot = read_requests(only=a.game)
+        notice = ""
+        try:
+            history.compare(snapshot)
+        except StoreError as exc:
+            if a.save_baseline:
+                raise
+            notice = str(exc)
+        obj = snapshot.summary()
+        total = obj["totals"]
+        lines = ["着色器请求检查  ·  仅统计文件信息，不读取请求正文，不上传"]
+        for game in obj["games"]:
+            title = game["name"] + "  " + game["version"]
+            if game["requests"] is None:
+                lines.append(f"{title}  {game['note']}")
+                continue
+            lines.append(f"{title}  请求 {game['requests']}，待复查 {_show_count(game['candidates'])}，"
+                         f"晚于着色器包 {_show_count(game['newer_candidates'])}，"
+                         f"较基线新增 {_show_count(game['new_since_baseline'])}")
+            if game["state"] != "ok":
+                lines.append("    " + game["note"])
+            if game["empty"] or game["incomplete_pairs"] or game["ignored"]:
+                lines.append(f"    空文件 {game['empty']}，不完整文件对 {game['incomplete_pairs']}，"
+                             f"忽略的其他文件 {game['ignored']}")
+            if game["seed_changed"]:
+                lines.append("    本机着色器包的时间或大小发生变化，需复核基线。")
+        if notice:
+            obj["notice"] = notice
+            lines.append(notice)
+        if a.save_baseline:
+            count = history.save(snapshot)
+            obj["baselines_saved"] = count
+            lines.append(f"本次结果与更新前的基线比较，已为 {count} 款游戏设置新基线。")
+        lines.append("待复查仅表示未按标识匹配，不能据此判断实际画面问题。")
+        emit(obj, "\n".join(lines))
+        return int(not total["readable_games"] or any(
+            g["state"] in ("unreadable", "ambiguous", "ambiguous_version") for g in obj["games"]))
+    except (ScanError, StoreError) as exc:
+        emit({"error": str(exc)}, str(exc))
+        return 1
+    except Exception:
+        msg = "未能完成检查。请确认 HDC、手机连接与本地清单。"
+        emit({"error": msg}, msg)
+        return 1
+
+
 def main() -> int:
     utf8_output()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -249,6 +319,25 @@ def main() -> int:
     s.add_argument("--progress", choices=("text", "json"), default="text")
     s = sub.add_parser("scan", help="识别文件夹里的游戏")
     s.add_argument("folders", nargs="+")
+    s = sub.add_parser("textures", help="查看、试跑、准备和发送本机贴图缓存")
+    s.add_argument("--game", required=True, choices=("totk", "za", "oot", "mkw", "ksa", "sw5"), help="指定一款游戏")
+    s.add_argument("--part", default="main", choices=("main", "extra", "terrain", "all"),
+                   help="主贴图、内嵌贴图、地形或全部可用包")
+    s.add_argument("--workers", type=int, default=6, help="本机转换线程数，1 至 24")
+    s.add_argument("--source", type=Path, help="已准备好 romfs.bin 和 index.json 的目录")
+    s.add_argument("--upstream", type=Path, help="构建所用的固定版本参考仓库")
+    mode = s.add_mutually_exclusive_group()
+    s.add_argument("--previous", type=Path, help="主动更新单个包时，提供与手机完全相同的本机旧包副本")
+    mode.add_argument("--sample", type=int, metavar="N", help="试跑少量资源，完成校验后清理试跑数据")
+    mode.add_argument("--prepare", action="store_true", help="生成本机贴图包，完成后整包校验")
+    mode.add_argument("--verify", action="store_true", help="重新核对本机贴图包的大小、格式和完整摘要")
+    mode.add_argument("--send", action="store_true", help="发送给已退出的对应游戏，保留不同版本的已有包")
+    s = sub.add_parser("shaders", help="只读检查手机上的着色器请求，支持与本机基线比较")
+    s.add_argument("--game", default="", choices=("totk", "za", "oot", "mkw", "ksa", "sw5"), help="只检查指定游戏")
+    s.add_argument("--json", action="store_true", help="只输出汇总 JSON，不含文件名和设备标识")
+    mode = s.add_mutually_exclusive_group()
+    mode.add_argument("--save-baseline", action="store_true", help="在本机记住本次完整的检查结果，以后按此比较")
+    mode.add_argument("--clear-baseline", action="store_true", help="清除本机所有着色器检查基线，不改手机")
     s = sub.add_parser("build", help="一键构建并装到手机")
     s.add_argument("folders", nargs="*", help="放游戏文件的文件夹（不给则弹窗选择）")
     s.add_argument("-k", "--keys", help="prod.keys 所在的文件夹（或文件本身）")
@@ -260,7 +349,10 @@ def main() -> int:
     s.add_argument("--progress", choices=("text", "json"), default="text")
     a = ap.parse_args()
     try:
-        return {"setup": cmd_setup, "scan": cmd_scan, "build": cmd_build}[a.cmd](a)
+        if a.cmd == "textures":
+            from .textures import command
+            return command(a)
+        return {"setup": cmd_setup, "scan": cmd_scan, "shaders": cmd_shaders, "build": cmd_build}[a.cmd](a)
     except KeyboardInterrupt:
         return 130
     except SystemExit as e:

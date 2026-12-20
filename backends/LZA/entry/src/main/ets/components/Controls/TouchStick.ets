@@ -13,9 +13,10 @@ export struct TouchStick {
   private pointer: number = -1;
   private epoch: number = 0;
   private downTimestamp: number = 0;
+  private lastTimestamp: number = 0;
 
   private resetControl(): void {
-    if (this.pointer >= 0) totk.releaseTouchPointer(this.pointer, this.epoch);
+    if (this.pointer >= 0) totk.cancelTouchPointer(this.pointer, this.epoch);
     this.pointer = -1;
     this.offsetX = 0;
     this.offsetY = 0;
@@ -43,16 +44,25 @@ export struct TouchStick {
     const timestamp = readTouchTimestamp(event);
     if (!Number.isFinite(timestamp)) return;
     if (event.type === TouchType.Cancel) {
-      if (timestamp >= this.downTimestamp) this.resetControl();
+      if (timestamp >= this.downTimestamp && (event.changedTouches.length === 0 ||
+        event.changedTouches.some((item: TouchObject) => item.id === this.pointer))) this.resetControl();
       return;
+    }
+    if (event.type === TouchType.Down && this.pointer >= 0 && this.epoch !== totk.getTouchInputEpoch()) {
+      this.resetControl();
     }
     event.changedTouches.forEach((touch: TouchObject) => {
       if (event.type === TouchType.Down && this.controlEnabled && this.pointer < 0) {
-        this.pointer = touch.id;
+        if (touch.id < 0 || !Number.isFinite(touch.x) || !Number.isFinite(touch.y)) return;
         this.epoch = totk.getTouchInputEpoch();
+        if (this.epoch === 0) return;
+        this.pointer = touch.id;
         this.downTimestamp = timestamp;
+        this.lastTimestamp = timestamp;
         this.move(touch);
-      } else if (touch.id === this.pointer && timestamp >= this.downTimestamp && event.type === TouchType.Move) {
+      } else if (touch.id === this.pointer && timestamp >= this.lastTimestamp && event.type === TouchType.Move) {
+        if (!Number.isFinite(touch.x) || !Number.isFinite(touch.y)) return;
+        this.lastTimestamp = timestamp;
         this.move(touch);
       } else if (touch.id === this.pointer && timestamp >= this.downTimestamp && event.type === TouchType.Up) {
         this.resetControl();

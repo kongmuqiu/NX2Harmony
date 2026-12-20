@@ -26,6 +26,10 @@
 #include "vk_subgroup.h"
 #include "vk_position.h"
 #include <errno.h>
+#ifdef TOTK_OHOS
+#include <unistd.h>
+#include <stdlib.h>
+#endif
 #include <inttypes.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -774,14 +778,59 @@ static void answers_json(const answers_t *a, char *out, size_t cap) {
     PUT("}");
 #undef PUT
 }
+/* Local requests can be pulled by the desktop while a game is running.
+ * Stage beside the final path so readers only see a complete JSON file.
+ * Keep partial files out of the .json namespace, even after a process exit. */
+#ifdef TOTK_OHOS
+static FILE *request_open_stage(char *stage, size_t cap, const char *path) {
+    int n = snprintf(stage, cap, "%s.XXXXXX", path);
+    if (n < 0 || (size_t)n >= cap) return NULL;
+    int fd = mkstemp(stage);
+    if (fd < 0) return NULL;
+    FILE *out = fdopen(fd, "wb");
+    if (!out) { close(fd); unlink(stage); }
+    return out;
+}
+#endif
+
+/* Avoid a formatted stdio call per byte on a cache miss. */
+static int request_hex(FILE *f, const uint8_t *data, size_t size) {
+    static const char digits[] = "0123456789abcdef";
+    char buf[4096];
+    while (size) {
+        size_t count = size > sizeof buf / 2 ? sizeof buf / 2 : size;
+        for (size_t i = 0; i < count; i++) {
+            buf[2 * i] = digits[data[i] >> 4];
+            buf[2 * i + 1] = digits[data[i] & 15];
+        }
+        if (fwrite(buf, 2, count, f) != count) return 0;
+        data += count;
+        size -= count;
+    }
+    return 1;
+}
+static int request_finish(FILE *f, int ok, const char *stage, const char *path) {
+    if (ferror(f) || fflush(f)) ok = 0;
+    if (fclose(f)) ok = 0;
+#ifdef TOTK_OHOS
+    if (!ok || rename(stage, path)) {
+        unlink(stage);
+        return 0;
+    }
+#else
+    (void)stage;
+    (void)path;
+#endif
+    return ok;
+}
+
 static void request_miss(const char *key, int st, const uint8_t *control, const uint8_t *code, const answers_t *a) {
     char aj[16384]; answers_json(a, aj, sizeof aj);
     unsigned char md[32]; host_sha256(aj, strlen(aj), md);
     char variant[80]; snprintf(variant, sizeof variant, "%.64s-", key);
     for (int i = 0; i < 6; i++) snprintf(variant + 65 + 2 * i, 3, "%02x", md[i]);
     static nvn_hmap missed = {.klen = 80}; char k[80] = {0}; memcpy(k, variant, strlen(variant));
-    if (nvn_hm_get(&missed, k)) { static int said; if (said++ < 4) LOGV("[shader-miss] %s: already requested", variant); return; }
-    nvn_hm_put(&missed, k, (void *)1);
+    if (nvn_hm_get(&missed, k)) return;
     const char *dir = getenv("TOTK_SHADER_REQ_DIR"); if (!dir || !*dir) dir = "shader-requests";
     int background = vk_seed_io_active();
 #ifdef TOTK_OHOS
@@ -789,30 +838,58 @@ static void request_miss(const char *key, int st, const uint8_t *control, const 
        rare (once per missing variant), so it is written to the file directly; TOTK_SHADER_REQ_DIR is absolute (totk_napi.c). */
     background = 0;
 #endif
-    if (!background) mkdir(dir, 0755);
+    if (!background && mkdir(dir, 0700) && errno != EEXIST) {
+        static int said; if (said++ < 4) LOGV("[shader-miss] local directory unavailable");
+        return;
+    }
     uint32_t c1o, c1t; memcpy(&c1o, control + 0x700, 4); memcpy(&c1t, control + 0x704, 4);
     size_t skip = st == 5 ? 0 : 0x30;
     if (!c1t || c1t > (16u << 20) || c1o > c1t || c1t < skip) {
         static int said; if (said++ < 8) LOGV("[shader-miss] %s %s: no request (code section c1 %#x..%#x); its draws are skipped", st == 0 ? "vs" : st == 1 ? "ps" : "cs", variant, c1o, c1t);
         return;
     }
-    char path[1024]; snprintf(path, sizeof path, "%s/%s.json", dir, variant);
+    char path[1024];
+    int len = snprintf(path, sizeof path, "%s/%s.json", dir, variant);
+    if (len < 0 || (size_t)len >= sizeof path) {
+        static int said; if (said++ < 4) LOGV("[shader-miss] request path too long");
+        return;
+    }
     char *json = NULL; size_t json_size = 0;
+#ifdef TOTK_OHOS
+    char stage[sizeof path + 8];
+    FILE *f = request_open_stage(stage, sizeof stage, path);
+#else
+    const char *stage = NULL;
     FILE *f = background ? open_memstream(&json, &json_size) : fopen(path, "w");
-    if (!f) { static int said; if (said++ < 8) LOGV("[shader-miss] %s: cannot open the request (%s): %s", variant, background ? "memstream" : path, strerror(errno)); return; }
-    HK_ADD(sreq, 1);
+#endif
+    if (!f) {
+        static int said; if (said++ < 4) LOGV("[shader-miss] cannot open local request");
+        return;
+    }
     fprintf(f, "{\"variant\":\"%s\",\"stage\":\"%s\",\"depth_minus_w\":%s", variant, st == 0 ? "vs" : st == 1 ? "ps" : "cs", totk_depth_near_minus_w && totk_depth_near_minus_w() ? "true" : "false");
     fprintf(f, ",\"early_fragment_tests\":%s", vk_nvn_early_tests(control, ctl_key_len(control), st) ? "true" : "false");
     if (st == 5) { uint32_t l[3]; memcpy(l, control + 0x748, 12); fprintf(f, ",\"local\":[%u,%u,%u]", l[0], l[1], l[2]); }
-    fputs(",\"c1\":\"", f); for (uint32_t i = c1o; i < c1t; i++) fprintf(f, "%02x", code[i]);
-    fputs("\",\"code_hex\":\"", f); for (size_t i = skip; i < c1t; i++) fprintf(f, "%02x", code[i]);
-    fprintf(f, "\",%s\n", aj + 1);   /* the answers' own members (and their closing brace) after the request's */
-    if (fclose(f)) { static int said; if (said++ < 4) LOGV("[shader-miss] %s: cannot finish the request: %s", variant, strerror(errno)); free(json); return; }
+    fputs(",\"c1\":\"", f);
+    int ok = request_hex(f, code + c1o, c1t - c1o);
+    fputs("\",\"code_hex\":\"", f);
+    if (ok) ok = request_hex(f, code + skip, c1t - skip);
+    fprintf(f, "\",%s\n", aj + 1);
+    if (!request_finish(f, ok, stage, path)) {
+        static int said; if (said++ < 4) LOGV("[shader-miss] cannot finish local request");
+        free(json);
+        return;
+    }
     if (background) {
-        if (!vk_seed_io_request(dir, variant, json, json_size)) { free(json); RED(4, "shader request queue allocation failed: %s", variant); }
+        if (!vk_seed_io_request(dir, variant, json, json_size)) {
+            free(json);
+            RED(4, "shader request queue allocation failed");
+            return;
+        }
     } else vk_shader_xlate_enqueue(path, variant, seed_dir());
+    nvn_hm_put(&missed, k, (void *)1);
+    HK_ADD(sreq, 1);
     static uint64_t n; n++;
-    if (n <= 20 || n % 100 == 0) LOGV("[shader-miss] %s %s is not in the seed: its draws are skipped (request %llu %s in %s)", st == 0 ? "vs" : st == 1 ? "ps" : "cs", variant, (unsigned long long)n, background ? "queued" : "saved", dir);
+    if (n <= 20 || n % 100 == 0) LOGV("[shader-miss] local request %llu %s", (unsigned long long)n, background ? "queued" : "saved");
 }
 
 /* ---------- programs ---------- */

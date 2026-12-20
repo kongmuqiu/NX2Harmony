@@ -326,6 +326,11 @@ static int bc_to_etc(uint32_t fmt, int kind, const uint8_t *blocks, size_t pitch
     atomic_fetch_add_explicit(&g_etc_blocks, (uint64_t)(pw / 4) * (ph / 4), memory_order_relaxed);
     return atomic_load(&j.bad) ? -1 : 0;
 }
+#define NXBC_TITLE "totk"
+#define NXBC_USE_LOCAL 1
+#include "vk_pc_bc.h"
+#undef NXBC_USE_LOCAL
+#undef NXBC_TITLE
 static _Atomic uint64_t g_fmt_bytes[256], g_fmt_count[256];   /* live image memory by NVN format (the GPU-memory kill line) */
 static void fmt_bytes_add(const vk_img *im, int sign) {
     atomic_fetch_add_explicit(&g_fmt_bytes[im->nvn_fmt & 255], (uint64_t)(sign * (int64_t)im->mem.size), memory_order_relaxed);
@@ -900,6 +905,9 @@ static _Atomic uint64_t g_chash_decayed;
 static void churn_report(uint64_t frame);
 #endif
 void vk_upload_report(uint64_t frame) {
+#ifdef TOTK_OHOS
+    nxbc_report(frame);
+#endif
     upload_pool_stats s; upload_pool_stats_take(&s);
     uint64_t n = atomic_exchange(&g_win_uploads, 0), bytes = atomic_exchange(&g_win_upload_bytes, 0), ns = atomic_exchange(&g_win_upload_ns, 0);
     {   uint64_t ns = atomic_exchange_explicit(&g_etc_ns, 0, memory_order_relaxed), px = atomic_exchange_explicit(&g_etc_px, 0, memory_order_relaxed), bl = atomic_exchange_explicit(&g_etc_blocks, 0, memory_order_relaxed);
@@ -1146,9 +1154,29 @@ static void upload_inner(vk_tex *x) {
                 if (linear) { size_t stride = nvn_tex_linear_stride(&t->d); bad = im->mipdrop; for (size_t r = 0; !bad && r < rows * z; r++) memcpy(blocks + r * pitch, t->mem + r * stride, pitch); }
                 else bad = nvn_deswizzle(&t->d, l + im->mipdrop, y, t->mem, blocks, pitch);
                 size_t slice = etc >= 0 ? (size_t)((w + 3) / 4) * ((h + 3) / 4) * etc_bb : (size_t)w * h * bc_bpp;
-                for (uint32_t s = 0; !bad && s < z; s++)
+                uint64_t bc_begin = g_hitch_on && !bad ? host_now_ns() : 0;
+                for (uint32_t s = 0; !bad && s < z; s++) {
+                    if (nxbc_lookup(t->d.format, etc, 0, blocks + (size_t)s * pitch * rows, pitch, w, h,
+                                    stg + off + s * slice, slice)) continue;
+                    uint64_t live_start = host_now_ns();
+                    uint8_t *learned = nxbc_local_scratch(t->d.format, slice);
+                    uint8_t *upload_dst = stg + off + s * slice;
+                    uint8_t *converted = learned ? learned : upload_dst;
                     bad = etc >= 0 ? bc_to_etc(t->d.format, etc, blocks + (size_t)s * pitch * rows, pitch, w, h, stg + off + s * slice)
-                                   : nvn_bc_decode(t->d.format, blocks + (size_t)s * pitch * rows, pitch, w, h, stg + off + s * slice, (size_t)w * bc_bpp);
+                                   : nvn_bc_decode(t->d.format, blocks + (size_t)s * pitch * rows, pitch, w, h, converted, (size_t)w * bc_bpp);
+                    if (learned) {
+                        if (bad) free(learned);
+                        else {
+                            memcpy(upload_dst, learned, slice);
+                            nxbc_remember(t->d.format, blocks+(size_t)s*pitch*rows, pitch, w, h, learned, slice);
+                        }
+                    }
+                    atomic_fetch_add_explicit(&nxbc_fallback_ns, host_now_ns() - live_start, memory_order_relaxed);
+                }
+                if (bc_begin && !bad) {
+                    HK_ADD(bcstage_ns,host_now_ns()-bc_begin);
+                    HK_ADD(bcstage_bytes,slice*z); HK_ADD(bcstage_slices,z);
+                }
                 free(blocks);
                 if (bad) { RED(8, "BC %s failed: format %#x target %d", etc >= 0 ? "to ETC2" : "decode", t->d.format, t->d.target); im->share_hash = 0; free(regions); return; }   /* totk-ohos: as above */
                 regions[nr++] = (VkBufferImageCopy){.bufferOffset = so + off, .imageSubresource = {im->aspect, l, y, 1}, .imageExtent = {w, h, z}};

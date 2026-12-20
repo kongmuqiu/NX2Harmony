@@ -30,12 +30,24 @@ export struct SavesPanel {
   @State failed: boolean = false;
   onChanged: () => void = () => {};
 
+  private attached: boolean = false;
+
   private store(): SaveStore {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    return new SaveStore(context.filesDir, context.cacheDir);
+    const store = new SaveStore(context.filesDir, context.cacheDir);
+    store.canImport = () => this.attached && !totk.isStarted();
+    return store;
   }
 
-  aboutToAppear(): void { this.refresh(); }
+  aboutToAppear(): void { this.attached = true; this.refresh(); }
+  aboutToDisappear(): void { this.attached = false; }
+
+  private unavailable(): boolean {
+    if (!this.attached || this.busy) return true;
+    if (!SaveStore.transferActive()) return false;
+    this.say('正在处理其他存档操作，请稍后再试', true);
+    return true;
+  }
 
   private refresh(): void {
     try {
@@ -49,12 +61,14 @@ export struct SavesPanel {
   }
 
   private say(text: string, failed: boolean): void {
+    if (!this.attached) return;
     this.message = text;
     this.failed = failed;
     if (failed) hilog.error(0x4D47, 'NGSaves', '%{public}s', text);
   }
 
   private async exportSaves(): Promise<void> {
+    if (this.unavailable()) return;
     this.busy = true;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -62,23 +76,25 @@ export struct SavesPanel {
       this.say(name.length > 0 ? '已导出：' + name : '已取消', false);
     } catch (e) {
       this.say('导出失败：' + ((e as Error).message ?? String(e)), true);
+    } finally {
+      if (this.attached) this.busy = false;
     }
-    this.busy = false;
   }
 
   private async importSaves(): Promise<void> {
+    if (this.unavailable()) return;
     if (totk.isStarted()) { this.say('游戏正在运行，重新打开应用后再导入', true); return; }
     this.busy = true;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const n = await this.store().importZip(context);
-      this.say(n < 0 ? '已取消' : (numberedSlots() ? '已导入 ' + n + ' 个存档位' : '已导入存档') +
-        '；原来的存档已备份', false);
+      this.say(n < 0 ? '已取消' : (numberedSlots() ? '已导入 ' + n + ' 个存档位' : '已导入存档'), false);
     } catch (e) {
       this.say('导入失败：' + ((e as Error).message ?? String(e)), true);
+    } finally {
+      if (this.attached) this.busy = false;
     }
-    this.busy = false;
-    this.refresh();
+    if (this.attached) this.refresh();
   }
 
   private confirmRestore(b: SaveBackup): void {
@@ -91,6 +107,7 @@ export struct SavesPanel {
   }
 
   private restore(b: SaveBackup): void {
+    if (this.unavailable()) return;
     if (totk.isStarted()) { this.say('游戏正在运行，重新打开应用后再恢复', true); return; }
     try {
       this.store().restore(b);

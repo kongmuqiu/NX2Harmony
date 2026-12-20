@@ -91,7 +91,7 @@ backends/          NativeGames-harmonyos（王国之泪）· LZA（Z-A）· OOT�
 |---|---|---|
 | 解开 1.4.3 更新 | 解开 NUP 的更新部分（逐个文件核对 SHA-256） | 解开 NUP 的更新部分（同样核对） |
 | 合并本体和更新的 RomFS，按 1.4.3 核对 | 改写 `main` 和 `sdk`（对照预期哈希） | 核对代码模块（build ID、SHA-256） |
-| RomFS 补丁文件；屏幕比 16:9 宽时另做 `romfs-patches-<宽>x<高>` | 运行时表 | `main`、`sdk`、`subsdk0` 存成未压缩 |
+| RomFS 补丁文件；屏幕宽高比相对 16:9 增幅超过 1% 时另做 `romfs-patches-<宽>x<高>` | 运行时表 | `main`、`sdk`、`subsdk0` 存成未压缩 |
 | 系统字体（`nx2h/fonts.py`） | 打包 RomFS | 改写这三个模块 |
 | 着色器翻译器（在 .NET SDK 容器里编译） | 系统字体 | 运行时表 |
 | 改写游戏代码 | 着色器翻译器 | 打包 RomFS（约 12 分钟） |

@@ -68,7 +68,7 @@ export struct GameMenu {
         Row() {
           Image($r('app.media.game_icon')).width(42).height(42).borderRadius(12).margin({ right: 12 })
           Column() {
-            Text('游 戏 暂 停').fontSize(11).fontWeight(FontWeight.Bolder).fontColor(GameProfile.accent)
+            Text('游 戏 菜 单').fontSize(11).fontWeight(FontWeight.Bolder).fontColor(GameProfile.accent)
             Text(GameProfile.title).fontSize(17).fontWeight(FontWeight.Bolder).fontColor(Ui.text).maxLines(1)
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           Stack() {
@@ -97,7 +97,7 @@ export struct GameMenu {
           MenuTile({ badgeName: 'settings', label: '游戏设置', value: '应用后重启', onTap: () => { this.onSettings(); } })
           MenuTile({ badgeName: this.touchMode === 'hide' ? 'eye_off' : 'touch', label: '触屏按键',
             value: touchModeText(this.touchMode), onTap: () => { this.onTouchMode(); } })
-          MenuTile({ badgeName: 'controller', label: '按键布局', value: this.standard ? '标准手柄' : '游戏定制',
+          MenuTile({ badgeName: 'controller', label: '按键布局', value: this.standard ? '标准手柄' : '冒险布局',
             onTap: () => { this.onLayout(); } })
         }.width('100%')
         Row({ space: 10 }) {
@@ -106,7 +106,7 @@ export struct GameMenu {
           MenuTile({ badgeName: 'home', label: '回到启动页', value: '会结束游戏', onTap: () => { this.onHome(); } })
         }.width('100%')
       }
-      .width(660)
+      .width('96%').constraintSize({ maxWidth: 660 })
       .padding(16)
       .borderRadius({ topLeft: 28, bottomRight: 28, topRight: 10, bottomLeft: 10 })
       .backgroundColor(alpha(Ui.bg2, 0.95))
