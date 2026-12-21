@@ -60,6 +60,12 @@ static void nx_pso_restore_history(int automatic, const pso_record *records) {
     pso_restore();
     nx_pso_clear_tail(g_pw_done, g_pw_total);
     nx_pso_clear_tail(g_pw_saved_done, g_pw_total);
+    /* A legacy marker can restore every bit without a companion list.
+     * Even if the driver reports no growth, ask the normal saver to pair
+     * that progress on its next quiet or background flush. Do not clear
+     * the live completion bits or schedule already completed work. */
+    if (!nx_pso_saved_count && g_pw_completed)
+        memset(g_pw_saved_done, 0, sizeof g_pw_saved_done);
     if (nx_pso_saved_count)
         LOGV("[pso-local] verified list prefix %u/%u, restored %u slots", g_pw_total, live, g_pw_completed);
     g_pw_total = live;

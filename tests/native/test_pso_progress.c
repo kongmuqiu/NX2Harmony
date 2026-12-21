@@ -125,6 +125,9 @@ int main(void) {
     boot(1);
     assert(g_pw_completed==5 && g_pw_done[1]==7 && !g_pw_done[2]);
     assert(nx_pso_prefix_done(4)==2 && nx_pso_prefix_done(11)==5);
+    /* No change to the driver cache or scheduled bits: a migrated local
+     * list must still be saved at least once. */
+    assert(memcmp(g_pw_done,g_pw_saved_done,PSO_BITMAP_BYTES)!=0);
 
     /* New entries and completions observed after extraction are not acknowledged. */
     void *snap=sample();
@@ -143,6 +146,7 @@ int main(void) {
     /* Restart after further gameplay: original slots only, including non-prefix selections. */
     boot(1);
     assert(g_pw_completed==5 && nx_pso_start_count==13 && nx_pso_saved_count==12);
+    assert(memcmp(g_pw_done,g_pw_saved_done,PSO_BITMAP_BYTES)==0);
     assert(g_pw_done[1]==7);
     g_pw_done[1]|=16;
     save();
