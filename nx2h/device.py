@@ -77,6 +77,9 @@ def parse_size(text: str):
 
 
 WIFI_ENV = "NX2H_WIFI_TARGET"
+USB_ENV = "NX2H_USB_TARGET"
+MULTIPLE_TARGETS = "检测到多个调试连接，请在环境页选择 USB 或无线连接。"
+_USB_KEY = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]*")
 WIFI_BACKOFF = 20.0
 _wifi_deadlines = {}
 _wifi_guard = threading.Lock()
@@ -96,6 +99,20 @@ def wifi_endpoint(text: str) -> str:
     if str(ip) != host or ip.is_unspecified or ip.is_multicast or int(ip) == 0xffffffff:
         return ""
     return f"{ip}:{int(port)}"
+
+
+def usb_key(text: str) -> bool:
+    return bool(_USB_KEY.fullmatch(text or ""))
+
+
+def usb_targets(text: str) -> list:
+    """Only explicit USB Connected rows of hdc list targets -v. Ignore stale TCP entries."""
+    found = []
+    for line in (text or "").splitlines():
+        row = line.split()
+        if len(row) >= 3 and row[1:3] == ["USB", "Connected"] and usb_key(row[0]):
+            found.append(row[0])
+    return found
 
 
 def phone_detail(target: str, name: str) -> str:
@@ -517,15 +534,18 @@ def java_for_scripts(path: str) -> Optional[Path]:
 
 
 class Hdc:
+    selection_issue = ""
+
     def __init__(self):
         conf = config.local().get("hdc") or {}
         env = _backend_env()
         self.exe = (conf.get("exe") or os.environ.get("TOTK_HDC") or env.get("TOTK_HDC")
                     or str(deveco_root() / "sdk/default/openharmony/toolchains/hdc.exe"))
         self.server = conf.get("server") or os.environ.get("TOTK_HDC_SERVER") or env.get("TOTK_HDC_SERVER") or ""
-        # A manual Wi-Fi choice travels to this window's build process only.
+        # A manual choice travels to this window and its child builds only.
         self.wifi = os.environ.get(WIFI_ENV, "")
-        self.target = self.wifi or conf.get("target") or os.environ.get("TOTK_HDC_TARGET") or env.get("TOTK_HDC_TARGET") or ""
+        self.target = (self.wifi or os.environ.get(USB_ENV) or conf.get("target")
+                       or os.environ.get("TOTK_HDC_TARGET") or env.get("TOTK_HDC_TARGET") or "")
 
     def available(self) -> bool:
         return Path(self.exe).is_file()
@@ -581,6 +601,7 @@ class Hdc:
 
     def pick(self) -> str:
         """Choose one phone once. A missing configured or previously selected phone is never replaced."""
+        self.selection_issue = ""
         if self._wifi_session():
             return self.target if self.connect_wifi() else ""
         ts = self.targets()
@@ -591,6 +612,8 @@ class Hdc:
         if len(ts) == 1:
             self.target = ts[0]
             return self.target
+        if len(ts) > 1:
+            self.selection_issue = MULTIPLE_TARGETS
         return ""
 
     def discover(self) -> str:
@@ -615,6 +638,7 @@ class Hdc:
                 continue
             if not self.target:
                 if len(visible) != 1:
+                    self.selection_issue = MULTIPLE_TARGETS
                     break   # multiple phones and none selected
                 self.target = visible[0]   # pin before pick() rechecks the server
             self.server = other.server

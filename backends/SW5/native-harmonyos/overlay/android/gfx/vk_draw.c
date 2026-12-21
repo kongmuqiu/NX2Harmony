@@ -937,6 +937,7 @@ static float d16_clear(float v) { double t = (double)v * 65535.0; return d16tie_
 typedef struct { uint64_t img; uint32_t w, h; int fmt; vk_tex *x; } probe_in;
 static probe_in g_pin[16]; static int g_npin, g_pdummy, g_pzero; static char g_pkey[24];
 static uint64_t g_stat_dummy_tex, g_stat_zero_buf;
+static uint64_t g_stat_no_texture, g_stat_non3d;
 typedef struct { VkBuffer b; VkDeviceSize off, n; uint64_t addr; uint8_t stage, reg, storage; } probe_buf;
 enum { PROBE_BUFS = 12, PROBE_BUF_BYTES = 256 };
 static probe_buf g_pbuf[PROBE_BUFS]; static int g_npbuf; static uint8_t g_pbuf_data[PROBE_BUFS][PROBE_BUF_BYTES];
@@ -4392,6 +4393,7 @@ static uint32_t pipe_write_mask(const pipe_key *k) {   /* the key's channel mask
 #include "vk_pso_runtime.inc"
 #undef vk_pipeline_keys_saved
 #include "vk_pso_progress.h"
+#include "vk_draw_dependencies.h"
 #include "vk_pso_plan.h"
 
 /* Both fast-link and ordinary publication run this with g_pq_mu held. Keep the
@@ -5315,16 +5317,16 @@ static VkPipeline pipe_get(vk_shader *vs, vk_shader *fs, int prim, VkPipelineLay
         if (s == PE_READY) {
             return pipe_ready_get(e);
         }
-        VkPipeline fast = !e->predicted && !capture ? pipe_fast_get(e) : VK_NULL_HANDLE;
+        int must_finish = nx_draw_must_finish(capture, vs, fs);
+        VkPipeline fast = !e->predicted && !must_finish ? pipe_fast_get(e) : VK_NULL_HANDLE;
         if (fast && pipe_pending(s)) return fast;
         uint64_t sub = vk_game_submit_serial();
         unsigned bound = pipe_wait_max();
-        /* Only opt-in prediction-origin entries join at their first demand (upstream pso_pend_take).
-           Skipping one could hide a draw that the original cache-only probe would have satisfied.
-           Ordinary screen misses retain async/skipped-submission bounds; captures always join/build. */
-        if (pipe_pending(s) && (g_ohos_wait_for_pso || e->predicted || capture || (bound && e->wait_sub != sub && e->skipped >= bound))) {
+        /* Predicted draws, captures and storage producers must finish.
+         * Only ordinary draws may wait for the skipped-submission bound. */
+        if (pipe_pending(s) && (g_ohos_wait_for_pso || e->predicted || must_finish || (bound && e->wait_sub != sub && e->skipped >= bound))) {
             uint64_t t0 = host_now_ns();
-            if (!g_ohos_wait_for_pso && !capture && !e->predicted) { HK_ADD(pipe_bounds, 1); LOGV("pipeline key %p reached %u skipped submissions: build/join synchronously", (void *)e, e->skipped); }
+            if (!g_ohos_wait_for_pso && !must_finish && !e->predicted) { HK_ADD(pipe_bounds, 1); LOGV("pipeline key %p reached %u skipped submissions: build/join synchronously", (void *)e, e->skipped); }
             pipe_predict_maybe(vk_exec_draw_next());
             s = pipe_build_now(e);
             uint64_t dt = host_now_ns() - t0; g_win_prewarm_wait++; g_win_prewarm_wait_ns += dt; g_cum_pipe_ns += dt;
@@ -5373,8 +5375,8 @@ static VkPipeline pipe_get(vk_shader *vs, vk_shader *fs, int prim, VkPipelineLay
     /* Non-screen colour targets retain the Gerudo capture guard: skipping 64x64 B10G11R11 + depth
        draws permanently changed plaza lighting (09a79bca6). Recognize aligned scene extents before this
        guard: e.g. requested960x540 renders960x536 and must not be mistaken for a persistent probe.
-       Depth-only shadow maps retain the existing worker policy; no capture replay/deferral is added. */
-    int async = compile_threads() > 0 && !g_ohos_wait_for_pso && (screen_aspect || !R.ncolor);
+       Depth-only draws keep the worker policy only when they have no other outputs. */
+    int async = compile_threads() > 0 && !g_ohos_wait_for_pso && !nx_draw_must_finish(capture, vs, fs);
     pso_trace_target_log(&e->k, "demand", e->frame, VK_SUCCESS, 0);
     uint64_t t0 = host_now_ns(); VkPipeline p;
     int cache_probe = V.has_cache_control;
@@ -6763,6 +6765,8 @@ static inline __attribute__((always_inline)) int bind_stage_body(VkCommandBuffer
                 int want = target; view = native_texture_by_id((int)(S.tex[stage][tslot] & 0xfffff), &want, &x);
                 if (stats) xlate_texture_view(S.tex[stage][tslot], x, view);
                 if (!view) { g_pdummy++; uint64_t n = ++g_stat_dummy_tex;
+                    if (!x) ++g_stat_no_texture;
+                    else if (target == 2 && !vk_tex_is3d(x)) ++g_stat_non3d;
                     if (n <= 16) LOGV("texture id %d (stage %d slot %d, shader %.16s) resolves to nothing: an all-zero dummy is bound (%llu so far)", (int)(S.tex[stage][tslot] & 0xfffff), stage, tslot, sh->key, (unsigned long long)n); }
                 else if (x && R.open) {
                     uint64_t im = (uint64_t)(uintptr_t)vk_tex_image(x); int k = 0; while (k < g_npin && g_pin[k].img != im) k++;
@@ -14659,6 +14663,13 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
           LOGV("frame %llu, shader seed files read: %llu in %.1f ms (longest %.1f ms)", (unsigned long long)n, (unsigned long long)fn, fns / 1e6, fmax / 1e6); }
         LOGV("frame %llu, diagnostics: %llu passes split by barriers; missing textures %llu, buffers outside the pools %llu",
              (unsigned long long)n, (unsigned long long)g_stat_inpass_barriers, (unsigned long long)g_stat_dummy_tex, (unsigned long long)g_stat_zero_buf);
+        /* Count binding attempts, including repeat visits to the same image.
+         * Keep the existing total and report why a typed fallback was used. */
+        if (g_stat_dummy_tex)
+            LOGV("[texture-fallback] total=%llu no_object=%llu non3d_for_3d=%llu other_view=%llu",
+                 (unsigned long long)g_stat_dummy_tex, (unsigned long long)g_stat_no_texture,
+                 (unsigned long long)g_stat_non3d,
+                 (unsigned long long)(g_stat_dummy_tex - g_stat_no_texture - g_stat_non3d));
         double rp, wt, gp, cpu, elapsed; uint64_t ns;
         vk_rec_lock(); vk_perf_take(&rp, &wt, &gp, &cpu, &elapsed, &ns); vk_rec_unlock();
         LOGV("frame %llu, per frame: recording %.1f ms, waiting for the GPU %.1f ms, GPU %.1f ms, %.1f submissions; descriptor sets %llu written, %llu reused",

@@ -72,6 +72,28 @@ class TargetSelection(unittest.TestCase):
         self.assertEqual(h.target, "")
         device.hdc_servers.assert_not_called()
 
+    def test_multiple_connections_do_not_become_an_offline_badge(self):
+        from nx2h import core
+        h = FakeHdc(connected=["cable", "127.0.0.1:31002"])
+        with mock.patch.object(core, "Hdc", return_value=h):
+            self.assertEqual(core.phone_status(), (False, device.MULTIPLE_TARGETS))
+            self.assertEqual(h.target, "")
+            self.assertFalse(h.commands)
+            h.servers[""] = []
+            self.assertEqual(core.phone_status(), (False, ""))
+        h.servers[""] = ["cable"]
+        self.assertEqual(h.pick(), "cable")
+        self.assertEqual(h.selection_issue, "")
+
+    def test_discovery_reports_ambiguity_without_selecting_a_server(self):
+        h = FakeHdc()
+        device.hdc_servers.return_value = [31002]
+        h.servers["127.0.0.1:31002"] = ["cable", "second"]
+        self.assertEqual(h.pick(), "")
+        self.assertEqual(h.selection_issue, device.MULTIPLE_TARGETS)
+        self.assertEqual((h.server, h.target), ("", ""))
+        device.config.save_local.assert_not_called()
+
     def test_discovery_skips_unrelated_server(self):
         device.hdc_servers.return_value = [31001, 31002]
         h = FakeHdc("phoneA")
@@ -167,7 +189,7 @@ class WifiSession(unittest.TestCase):
         self.core = core
         for patch in (mock.patch.dict(device._wifi_deadlines, {}, clear=True),
                       mock.patch.dict(core._phone_names, {}, clear=True),
-                      mock.patch.dict(device.os.environ, {device.WIFI_ENV: ""}),
+                      mock.patch.dict(device.os.environ, {device.WIFI_ENV: "", device.USB_ENV: ""}),
                       mock.patch.object(device.config, "local", return_value={}),
                       mock.patch.object(device.config, "save_local"),
                       mock.patch.object(device, "_backend_env", return_value={})):
@@ -296,6 +318,59 @@ class WifiSession(unittest.TestCase):
         with mock.patch.object(self.core, "Hdc", return_value=h):
             self.assertRaises(RuntimeError, self.core.connect_wifi, self.host)
         self.assertEqual(self.core.wifi_choice(), self.other)
+        device.config.save_local.assert_not_called()
+
+    def test_manual_usb_ignores_tcp_and_stale_rows_and_checks_shell(self):
+        device.config.local.return_value = {"hdc": {"exe": "mock-hdc"}}
+        h = self.session()
+        h.run.return_value = (self.host + " TCP Connected host hdc\n"
+                              "old USB Offline host hdc\nusb1 USB Connected host hdc\n"
+                              "usb2 USB Unauthorized host hdc\n")
+        self.core.choose_wifi(self.host)
+        with mock.patch.object(self.core, "Hdc", return_value=h):
+            candidate = self.core.connect_usb()
+        self.assertEqual(candidate, "usb1")
+        self.assertEqual(self.core.wifi_choice(), self.host)
+        h.run.assert_called_once_with("list", "targets", "-v", timeout=6, with_target=False)
+        self.assertEqual(h.commands, [("usb1", "", "echo NX2H_CONNECTED")])
+        self.core.choose_usb(candidate)
+        self.assertTrue(self.core.manual_connection())
+        self.assertEqual(self.core.wifi_choice(), "")
+        self.assertEqual(device.Hdc().target, "usb1")
+        self.core.choose_wifi(self.other)
+        self.assertEqual(device.Hdc().target, self.other)
+        self.assertNotIn(device.USB_ENV, device.os.environ)
+        device.config.save_local.assert_not_called()
+
+    def test_failed_usb_selection_keeps_wireless_choice(self):
+        self.core.choose_wifi(self.host)
+        for output in ("", "usb1 USB Ready", "usb2 USB Unauthorized", "usb2 USB Offline",
+                       "key USB Connected\nnext USB Connected", "a TCP Connected",
+                       "-flag USB Connected", "127.0.0.1:31002 USB Connected"):
+            h = self.session()
+            h.run.return_value = output
+            with self.subTest(rows=output), mock.patch.object(self.core, "Hdc", return_value=h):
+                self.assertRaises(RuntimeError, self.core.connect_usb)
+                self.assertFalse(h.commands)
+        h = self.session()
+        h.run.return_value = "usb2 USB Connected"
+        h.handshake = "unauthorized"
+        with mock.patch.object(self.core, "Hdc", return_value=h):
+            self.assertRaises(RuntimeError, self.core.connect_usb)
+        self.assertEqual(self.core.wifi_choice(), self.host)
+        self.assertRaises(ValueError, self.core.choose_usb, self.host)
+        self.assertEqual(self.core.wifi_choice(), self.host)
+
+    def test_usb_is_session_only_and_pinned_after_disconnect(self):
+        device.config.local.return_value = {"hdc": {"target": "prior", "exe": "mock-hdc"}}
+        self.core.choose_usb("cable")
+        h = device.Hdc()
+        with mock.patch.object(h, "targets", return_value=["other"]), mock.patch.object(h, "discover", return_value=""):
+            self.assertEqual(h.pick(), "")
+            self.assertEqual(h.target, "cable")
+        self.core.choose_wifi("")
+        self.assertFalse(self.core.manual_connection())
+        self.assertEqual(device.Hdc().target, "prior")
         device.config.save_local.assert_not_called()
 
     def test_transport_label_and_disconnect_clear_cached_name(self):

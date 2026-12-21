@@ -70,13 +70,25 @@ Automatic warm-up keeps one matching list per driver cache, up to about 12.4 MiB
 
 Local warm-up also covers a first draw that needs an exact state recorded before startup. If the driver requests another compilation and no ready pipeline is available, the draw waits, even for a known state outside the startup budget. This protects one-time draws such as menu backgrounds. New screen states can still compile asynchronously. The complete drawing mode waits for new pipelines as well.
 
-Mario Kart World selects up to 4,096 entries for automatic warm-up. The driver cache persists across launches, but each process needs its own pipeline objects. Alongside unfinished work, background workers rebuild up to 1,024 completed entries from this selection, ranked by use count. Only entries used at least twice qualify. Rebuilding keeps the original progress intact. This step does not run when warm-up is disabled or an explicit list is supplied. Measure startup and race entry separately.
+Mario Kart World selects up to 4,096 entries for automatic warm-up. The driver cache persists across launches, but each process needs its own pipeline objects. Background workers handle unfinished work and rebuild up to 1,024 completed entries from this selection. A valid local history can prioritize up to 256 recent entries. The remaining places go to pipelines built at least twice, ranked by build count. Rebuilding a completed entry never increases the completion count. Explicit lists and disabled warm-up keep their previous behavior.
+
+After more than 1,024 distinct pipeline requests during play, the game saves the last 256 distinct first requests. This helps a short menu visit preserve the previous race. Speculative background builds alone do not qualify. The order file is at most 1,068 bytes. It cannot mark unfinished work complete or enlarge the warm-up list. Compare startup and race entry times separately.
 
 In Pokémon Legends Z-A and Ocarina of Time, complete drawing mode recreates the selected pipeline objects in the background. Automatic warm-up selects up to 768 and 2,048 entries respectively. Explicit lists retain their original behavior. The first draw can still wait if its pipeline is not ready.
 
 Forest dialogue in Ocarina of Time also uses a whole-pool virtual mapping. Native storage for this class of mapping is allocated on a full mapping request, capped at 320 MiB in total. The tested scene requested 305 MiB. This allocation is separate from the on-disk warm-up list.
 
 Kirby Star Allies and Tears of the Kingdom rebuild previously completed pipeline objects from the current automatic selection in both local warm-up and complete drawing modes. The budgets are 768 and 1,024 entries respectively. This adds work at startup. Manual lists and disabled warm-up retain their original behavior.
+
+Within that 1,024-entry selection, Tears of the Kingdom gives priority to up to 768 local pipelines requested during play. A speculative background build alone earns no priority. The remaining entries follow the existing selection rules. A short visit to the menu retains unused entries from a previous session where possible. New scenes may still need compilation.
+
+The `.first-use` file beside the local list holds up to 3,116 bytes of indices and validation data. A repeated or out-of-range index, truncated file or changed key invalidates the entire hint. It cannot award completion bits or change the underlying cache validation. Developers can set `TOTK_OHOS_PSO_ORDER=0` to disable reading and writing these hints during comparisons.
+
+## Draw dependencies and empty textures
+
+In all six games, a draw that can write a buffer, storage image or transform feedback result waits for its pipeline when necessary. A later draw may depend on that data even if the first draw has no visible output. Treating all storage image bindings as possible writes can add a delay on first use.
+
+Empty 1D textures and 1D arrays use matching placeholder images. Samurai Warriors 5 keeps the original fallback total. The `[texture-fallback]` line separates missing objects, non-3D images in 3D slots and other view failures. The counts include repeated bindings of the same resource.
 
 ## HarmonyOS pool initialization
 

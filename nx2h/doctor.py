@@ -843,7 +843,7 @@ def checks() -> list:
                 continue
             out.append(Check("disk", f"磁盘空间（{drive} 至少 {gb} GB）", free >= gb, f"{drive} 剩余 {gb_text(free, gb)} GB"))
     tgt = hdc.pick() if hdc.available() else ""
-    detail = phone_detail(tgt, hdc.model() if tgt else "")
+    detail = hdc.selection_issue or phone_detail(tgt, hdc.model() if tgt else "")
     out.append(Check("phone", "鸿蒙手机连接（USB 或网络）", bool(tgt), detail, None, PHONE_HELP))
     return out
 

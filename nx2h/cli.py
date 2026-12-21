@@ -137,7 +137,10 @@ def cmd_build(a) -> int:
         return 1
     install = not a.no_install
     if install and not hdc.pick():
-        ev.red("没有找到已授权的手机，请检查 USB 或网络调试连接。只想出包可以加 --no-install")
+        if hdc.selection_issue:
+            ev.red("检测到多个调试连接。请只保留需要的连接，或在本机配置中指定 hdc.target。只想出包可以加 --no-install")
+        else:
+            ev.red("没有找到已授权的手机，请检查 USB 或网络调试连接。只想出包可以加 --no-install")
         return 1
     note = getattr(be, "phone_note", lambda: "")() if install else ""
     if note:   # a phone unlike the tested one (Mario Kart World: tested on 20 GB only): said, the build goes on

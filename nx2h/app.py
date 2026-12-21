@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog, QFrame, QHB
                                QVBoxLayout, QWidget)
 
 from . import __version__, config, core, doctor, signing
-from .device import PHONE_HELP
+from .device import MULTIPLE_TARGETS, PHONE_HELP
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 THEMES = {"0100F2C0115B6000": ("#3c6b4d", "#101614"), "0100F43008C44000": ("#3a5a8c", "#0f1220"),
@@ -572,7 +572,7 @@ class MainWindow(QMainWindow):
         self.runner.finished.connect(self.on_finished)
         self.stages = []
         self.last_detail = ""   # the build's latest tool output line ("detail" events)
-        self._wifi_busy = False
+        self._connection_busy = False
         self._phone_epoch = 0
         self._install_wanted = True
         self._install_build = False
@@ -641,7 +641,7 @@ class MainWindow(QMainWindow):
         self.phone_timer.start(5000)
 
     def poll_phone(self):
-        if self._phone_busy or self._wifi_busy or not self.re_btn.isEnabled() or not self.checks:
+        if self._phone_busy or self._connection_busy or not self.re_btn.isEnabled() or not self.checks:
             return
         self._phone_busy = True
         epoch = self._phone_epoch
@@ -653,9 +653,10 @@ class MainWindow(QMainWindow):
             return
         ok, detail = st
         ph = next((c for c in self.checks if c["key"] == "phone"), None)
-        if ph is None or (bool(ph["ok"]) == ok and (not ok or ph["detail"] == detail)):
+        detail = detail or "没有连接的手机"
+        if ph is None or (bool(ph["ok"]) == ok and ph["detail"] == detail):
             return
-        ph.update(ok=ok, detail=detail if ok else "没有连接的手机", how="" if ok else PHONE_HELP)
+        ph.update(ok=ok, detail=detail, how="" if ok else PHONE_HELP)
         self.render_device()
         self.render_checks()
         self.update_check_summary()
@@ -663,44 +664,50 @@ class MainWindow(QMainWindow):
     def _remember_install(self, enabled):
         self._install_wanted = enabled
 
-    def change_wifi(self, clear=False):
-        if self._wifi_busy or self.fixing or self.runner.running() or self.shader_busy or not self.re_btn.isEnabled():
+    def change_connection(self, clear=False, usb=False):
+        if self._connection_busy or self.fixing or self.runner.running() or self.shader_busy or not self.re_btn.isEnabled():
             QMessageBox.information(self, "手机连接", "请等当前操作结束后再切换手机连接。")
             return
         if clear:
             self.select_connection("")
             return
-        address, ok = QInputDialog.getText(
-            self, "连接 Wi-Fi 手机",
-            "输入手机无线调试页面显示的 IPv4 地址和端口，用冒号分隔。\n"
-            "本次使用期间只连接此地址，掉线后会重试。关闭软件后恢复原选择。",
-            QLineEdit.Normal, core.wifi_choice())
-        if not ok:
-            return
+        if not usb:
+            address, ok = QInputDialog.getText(
+                self, "连接 Wi-Fi 手机",
+                "输入手机无线调试页面显示的 IPv4 地址和端口，用冒号分隔。\n"
+                "本次使用期间只连接此地址，掉线后会重试。关闭软件后恢复原选择。",
+                QLineEdit.Normal, core.wifi_choice())
+            if not ok:
+                return
         self._phone_epoch += 1
-        self._wifi_busy = True
-        self.wifi_btn.setText("正在连接…")
+        self._connection_busy = True
+        (self.usb_btn if usb else self.wifi_btn).setText("正在连接…")
         self.start_btn.setEnabled(False)
-        for button in (self.wifi_btn, self.wifi_clear, self.re_btn, self.fix_btn):
+        for button in (self.usb_btn, self.wifi_btn, self.wifi_clear, self.re_btn, self.fix_btn):
             button.setEnabled(False)
-        run_bg(lambda: core.connect_wifi(address), self.wifi_done)
+        connect = core.connect_usb if usb else lambda: core.connect_wifi(address)
+        run_bg(connect, lambda result: self.connection_done(result, usb))
 
-    def wifi_done(self, result):
-        self._wifi_busy = False
+    def connection_done(self, result, usb):
+        self.usb_btn.setText("使用 USB")
+        self._connection_busy = False
         self.wifi_btn.setText("无线连接…")
-        for button in (self.wifi_btn, self.wifi_clear, self.re_btn):
+        for button in (self.usb_btn, self.wifi_btn, self.wifi_clear, self.re_btn):
             button.setEnabled(True)
         if isinstance(result, Exception):
             self.update_check_summary()
             self.start_btn.setEnabled(bool(self.selected and self.selected["buildable"]) and not self.runner.running())
             message = str(result) if isinstance(result, (ValueError, RuntimeError)) else "连接失败，请重新检查手机。"
-            QMessageBox.warning(self, "无线连接", message)
+            QMessageBox.warning(self, "USB 连接" if usb else "无线连接", message)
             return
-        self.select_connection(result)
+        self.select_connection(result, usb)
 
-    def select_connection(self, endpoint):
-        core.choose_wifi(endpoint)
-        self._wifi_busy = True
+    def select_connection(self, endpoint, usb=False):
+        if usb:
+            core.choose_usb(endpoint)
+        else:
+            core.choose_wifi(endpoint)
+        self._connection_busy = True
         self.wifi_clear.setVisible(bool(endpoint))
         self.start_btn.setEnabled(False)
         self.load_checks(False)
@@ -953,7 +960,7 @@ class MainWindow(QMainWindow):
             if i == len(items) - 1:
                 w.setObjectName("rowLast")
             self.bfiles.addWidget(w)
-        self.start_btn.setEnabled(bool(g["buildable"]) and not self.runner.running() and not self._wifi_busy)
+        self.start_btn.setEnabled(bool(g["buildable"]) and not self.runner.running() and not self._connection_busy)
         self.bhint.setText("" if g["buildable"] else "这个游戏现在不能一键构建")
 
     def render_device(self):
@@ -961,14 +968,15 @@ class MainWindow(QMainWindow):
         clear(self.bdev)
         ph = next((c for c in self.checks if c["key"] == "phone"), None)
         ok = bool(ph and ph["ok"])
+        multiple = bool(ph and not ok and ph["detail"] == MULTIPLE_TARGETS)
         self.bdev.addWidget(row("ok" if ok else "bad", "鸿蒙手机",
-                                ph["detail"] if ok else "未连接手机。请使用 USB 调试或在环境页连接 Wi-Fi 手机，也可以只构建 HAP。",
+                                ph["detail"] if ok or multiple else "未连接手机。请使用 USB 调试或在环境页连接 Wi-Fi 手机，也可以只构建 HAP。",
                                 self.install, last=True))
         self.install.setEnabled(ok and not self.runner.running())
         if not self.runner.running():
             self.install.setChecked(ok and self._install_wanted)
         offline = "无线手机未连接" if core.wifi_choice() else "手机未连接"
-        self.phone.setText(ph["detail"] if ok else offline)
+        self.phone.setText(ph["detail"] if ok else ("请选择连接" if multiple else offline))
         self.phone_badge.set_connected(ok)
 
     def render_stages(self):
@@ -982,7 +990,7 @@ class MainWindow(QMainWindow):
 
     def start_build(self):
         g = self.selected
-        if not g or self.runner.running() or self._wifi_busy:
+        if not g or self.runner.running() or self._connection_busy:
             return
         self.stages, self.hap_out, self.sign_project = [], "", ""
         self.show_detail("")
@@ -1145,7 +1153,7 @@ class MainWindow(QMainWindow):
         from .shader_store import StoreError
         if self.shader_busy or self.shader_closed:
             return
-        if self.fixing or self.runner.running() or self._wifi_busy:
+        if self.fixing or self.runner.running() or self._connection_busy:
             self.shader_status.setText("请等构建或环境安装完成后再检查。")
             return
         self.shader_busy = True
@@ -1286,11 +1294,14 @@ class MainWindow(QMainWindow):
         self.fix_btn.setObjectName("primary")
         self.fix_btn.clicked.connect(lambda: self.load_checks(True))
         self.wifi_clear = QPushButton("恢复原选择")
-        self.wifi_clear.setVisible(bool(core.wifi_choice()))
-        self.wifi_clear.clicked.connect(lambda: self.change_wifi(clear=True))
+        self.wifi_clear.setVisible(core.manual_connection())
+        self.wifi_clear.clicked.connect(lambda: self.change_connection(clear=True))
+        self.usb_btn = QPushButton("使用 USB")
+        self.usb_btn.clicked.connect(lambda: self.change_connection(usb=True))
         self.wifi_btn = QPushButton("无线连接…")
-        self.wifi_btn.clicked.connect(lambda: self.change_wifi())
+        self.wifi_btn.clicked.connect(lambda: self.change_connection())
         h.addWidget(self.wifi_clear)
+        h.addWidget(self.usb_btn)
         h.addWidget(self.wifi_btn)
         h.addWidget(self.re_btn)
         h.addWidget(self.fix_btn)
@@ -1327,6 +1338,7 @@ class MainWindow(QMainWindow):
 
     def load_checks(self, fix, first=False):
         self._phone_epoch += 1
+        self.usb_btn.setEnabled(False)
         self.wifi_btn.setEnabled(False)
         self.wifi_clear.setEnabled(False)
         self.fix_btn.setEnabled(False)
@@ -1444,7 +1456,8 @@ class MainWindow(QMainWindow):
         return bad
 
     def on_checks(self, cs, first):
-        switching, self._wifi_busy = self._wifi_busy, False
+        switching, self._connection_busy = self._connection_busy, False
+        self.usb_btn.setEnabled(True)
         self.wifi_btn.setEnabled(True)
         self.wifi_clear.setEnabled(True)
         if switching:

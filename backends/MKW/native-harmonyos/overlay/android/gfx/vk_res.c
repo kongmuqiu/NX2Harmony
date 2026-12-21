@@ -4662,13 +4662,17 @@ static VkImageView dummy_view_make(int target, int is_int);
 VkImageView vk_dummy_view(int target, int is_int) { return V.has_null_descriptor ? VK_NULL_HANDLE : dummy_view_make(target, is_int); }
 VkImageView vk_dummy_view_image(int target, int is_int) { return dummy_view_make(target, is_int); }
 static VkImageView dummy_view_make(int target, int is_int) {
-    static VkImageView views[11][2]; static VkImage imgs[2][2]; static vk_alloc mems[2][2];
+    static VkImageView views[11][2]; static VkImage imgs[3][2]; static vk_alloc mems[3][2];
     int t = target < 0 || target > 10 ? 1 : target, ii = is_int ? 1 : 0;
     if (views[t][ii]) return views[t][ii];
     int cube = t == 8 || t == 9, three = t == 2;
-    int slot = three ? 1 : 0;
+    /* A sampler1D (including an array of layers) requires a 1D image.
+     * Allocate each dimensionality lazily, even for a zero placeholder. */
+    int one = t == 0 || t == 3;
+    int slot = one ? 2 : three ? 1 : 0;
     if (!imgs[slot][ii]) {
-        VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = slot ? 0 : VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, .imageType = slot ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+        VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = slot ? 0 : VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+            .imageType = one ? VK_IMAGE_TYPE_1D : three ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
             .format = ii ? VK_FORMAT_R8G8B8A8_UINT : VK_FORMAT_R8G8B8A8_UNORM, .extent = {1, 1, 1}, .mipLevels = 1, .arrayLayers = slot ? 1 : 6, .samples = VK_SAMPLE_COUNT_1_BIT,
             .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
         VKCHECK(vkCreateImage(V.dev, &ci, NULL, &imgs[slot][ii]));
@@ -4683,7 +4687,6 @@ static VkImageView dummy_view_make(int target, int is_int) {
         totk_ft_count(FT_COUNT_TEX_REALIZATIONS, 1);
     }
     VkImageViewType vt = t == 0 ? VK_IMAGE_VIEW_TYPE_1D : t == 3 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : t == 4 || t == 6 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : cube ? (t == 9 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE) : three ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
-    if (vt == VK_IMAGE_VIEW_TYPE_1D || vt == VK_IMAGE_VIEW_TYPE_1D_ARRAY) vt = vt == VK_IMAGE_VIEW_TYPE_1D ? VK_IMAGE_VIEW_TYPE_2D : VK_IMAGE_VIEW_TYPE_2D_ARRAY;   /* a 2D image has no 1D views; 1D slots are rare */
     VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = imgs[slot][ii], .viewType = vt, .format = ii ? VK_FORMAT_R8G8B8A8_UINT : VK_FORMAT_R8G8B8A8_UNORM,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, cube ? 6 : 1}};
     VKCHECK(vkCreateImageView(V.dev, &vi, NULL, &views[t][ii]));

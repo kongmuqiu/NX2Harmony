@@ -4318,7 +4318,7 @@ typedef struct pipe_ent {
     int fast_attempted, replaced;      /* walking thread only */
     uint64_t wait_sub, retry_at; unsigned skipped, seen_failure;   /* walking thread only */
     uint64_t frame;                    /* originating request; immutable while queued/building */
-    int predicted, capture; uint32_t list_index, collected; struct pipe_ent *next;
+    int predicted, capture, requested; uint32_t list_index, collected; struct pipe_ent *next;
     vk_lend lend;                      /* g_pq_mu: the worker building it and any nice a waiter lent it */
 #ifdef TOTK_GAME_MKW
     uint8_t pso_class;                 /* TOTK_OHOS_MKW_PSO_STATS: 1 + its key's vk_pso_stats.h class, 0 not yet (recording thread) */
@@ -4504,11 +4504,15 @@ static uint32_t pipe_write_mask(const pipe_key *k) {   /* the key's channel mask
 /* Keep the validated upstream marker format and saver. Publish a copy
  * of its exact input list when the driver's snapshot succeeds. */
 #define vk_pipeline_keys_saved nx_pso_original_saved
+#define vk_pipeline_keys_collect_save nx_pso_original_collect_save
 #include "vk_pso_runtime.inc"
+#undef vk_pipeline_keys_collect_save
 #undef vk_pipeline_keys_saved
 #include "vk_pso_progress.h"
+#include "vk_draw_dependencies.h"
 #include "vk_pso_plan.h"
 #include "vk_mkw_restore.h"
+#include "vk_pso_first_use.h"
 static uint32_t mkw_handle_count, mkw_handles_ready;
 
 /* Both fast-link and ordinary publication run this with g_pq_mu held. Keep the
@@ -4564,6 +4568,7 @@ static void pso_collect_checked(pipe_ent *e) {
             uintptr_t old=(uintptr_t)nvn_hm_get(&g_pso_keys,r.key);
             if (old && old <= g_pso_count) {
                 e->collected=(uint32_t)old;
+                nx_use_collected(e);
                 if (r.capture && !g_pso_records[old-1].capture) {
                     g_pso_records[old-1].capture=1;
                     ++g_pso_generation;
@@ -4578,6 +4583,7 @@ static void pso_collect_checked(pipe_ent *e) {
             if (e->collected && !(learned++ % 64))
                 LOGV("[pso-local] collected %u graphics states from mesh sources", learned);
         }
+        nx_use_collected(e);
         return;
     }
     static unsigned rejected;
@@ -5344,6 +5350,9 @@ void vk_pipeline_prewarm(void) {
      * local option reads only successful records already bound to this app's cache path.
      * Keep the record indices used by the cache-bound completion bitmap. */
     int automatic = local && !path && current_cache && g_pso_collect && g_pso_count;
+    const char *use_order = getenv("TOTK_OHOS_PSO_ORDER");
+    int learn = local && !path && current_cache && g_pso_collect && (!enable || atoi(enable)) &&
+                (!use_order || atoi(use_order));
     if (automatic) path = g_pso_path;
     pso_record *records = path && (!enable || atoi(enable)) ? pso_read(path, &g_pw_total, g_pw_digest) : NULL;
     const char *cache = vk_pcache_current_path();
@@ -5360,13 +5369,24 @@ void vk_pipeline_prewarm(void) {
         LOGV("[pso-local] startup %u/%u graphics states; complete=%d", g_pw_total, g_pso_count, g_ohos_wait_for_pso);
     }
     if (path && (!enable || atoi(enable)) && !records) LOGV("[pso-prewarm] rejected unreadable/incompatible/checksum-failed list: %s", path);
+    uint32_t recent = nx_use_init(learn && (!g_pso_count || nx_pso_start_count), records,
+                                  nx_pso_start_count, slots, g_pw_total);
     if (slots) g_pw_completed = nx_pso_resumed(slots, g_pw_total, g_pw_done);
     else if (automatic && records) g_pw_completed = nx_pso_prefix_done(g_pw_total);
     pipe_ent *head = NULL, *tail = NULL;
     unsigned mesh_restored = 0;
     uint8_t restored[PSO_BITMAP_BYTES] = {0};
     unsigned refresh = automatic && records && g_pw_completed ?
-        mkw_handle_plan(records, g_pso_count, slots, g_pw_total, g_pw_done, restored) : 0;
+        mkw_handle_plan(records, g_pso_count, slots, g_pw_total, g_pw_done, restored,
+                          recent ? nx_previous.seen : NULL) : 0;
+    if (recent && refresh) {
+        unsigned picked = 0;
+        for (uint32_t j = 0; j < recent; ++j) {
+            uint32_t i = nx_previous.slots[j];
+            picked += (restored[i/8] >> (i%8)) & 1u;
+        }
+        LOGV("[pso-local] recent selection %u/%u within %u restored slots", picked, recent, refresh);
+    }
     if (records && (refresh || g_pw_total > g_pw_completed) && compile_threads()) {
         for (int priority = 1; priority >= 0; priority--) for (uint32_t j = 0; j < g_pw_total; j++) {
             uint32_t i = slots ? slots[j] : j;
@@ -5387,7 +5407,7 @@ void vk_pipeline_prewarm(void) {
             if (tail) tail->next = e; else head = e; tail = e;
         }
     }
-    if (mkw_handle_count) LOGV("[pso-local] rebuilding %u repeated graphics handles", mkw_handle_count);
+    if (mkw_handle_count) LOGV("[pso-local] rebuilding %u local graphics handles", mkw_handle_count);
     if (mesh_restored) LOGV("[pso-local] restored %u vertex stages from mesh sources", mesh_restored);
     free(slots);
     free(records);
@@ -5436,24 +5456,25 @@ static VkPipeline pipe_get(vk_shader *vs, vk_shader *fs, int prim, VkPipelineLay
     /* A memo hit still observes a worker's publication, including queued and failed entries. */
     if (e) {
         pso_demand(e, capture);
+        nx_use_request(e);
         last = e; int s = atomic_load_explicit(&e->state, memory_order_acquire);
         if (s == PE_READY) {
             return pipe_ready_get(e);
         }
-        VkPipeline fast = !e->predicted && !capture ? pipe_fast_get(e) : VK_NULL_HANDLE;
+        int must_finish = nx_draw_must_finish(capture, vs, fs);
+        VkPipeline fast = !e->predicted && !must_finish ? pipe_fast_get(e) : VK_NULL_HANDLE;
         if (fast && pipe_pending(s)) return fast;
         uint64_t sub = vk_game_submit_serial();
         unsigned bound = pipe_wait_max();
-        /* Only opt-in prediction-origin entries join at their first demand (upstream pso_pend_take).
-           Skipping one could hide a draw that the original cache-only probe would have satisfied.
-           Ordinary screen misses retain async/skipped-submission bounds; captures always join/build. */
+        /* Predicted draws, captures and storage producers must finish.
+         * Only ordinary draws may wait for the skipped-submission bound. */
 #ifdef TOTK_GAME_MKW
-        if (pipe_pending(s) && (g_ohos_wait_for_pso || e->predicted || capture || mkw_pipe_join() || (bound && e->wait_sub != sub && e->skipped >= bound))) {
+        if (pipe_pending(s) && (g_ohos_wait_for_pso || e->predicted || must_finish || mkw_pipe_join() || (bound && e->wait_sub != sub && e->skipped >= bound))) {
 #else
-        if (pipe_pending(s) && (g_ohos_wait_for_pso || e->predicted || capture || (bound && e->wait_sub != sub && e->skipped >= bound))) {
+        if (pipe_pending(s) && (g_ohos_wait_for_pso || e->predicted || must_finish || (bound && e->wait_sub != sub && e->skipped >= bound))) {
 #endif
             uint64_t t0 = host_now_ns();
-            if (!g_ohos_wait_for_pso && !capture && !e->predicted) { HK_ADD(pipe_bounds, 1); LOGV("pipeline key %p reached %u skipped submissions: build/join synchronously", (void *)e, e->skipped); }
+            if (!g_ohos_wait_for_pso && !must_finish && !e->predicted) { HK_ADD(pipe_bounds, 1); LOGV("pipeline key %p reached %u skipped submissions: build/join synchronously", (void *)e, e->skipped); }
             pipe_predict_maybe(vk_exec_draw_next());
             s = pipe_build_now(e);
             uint64_t dt = host_now_ns() - t0; g_win_prewarm_wait++; g_win_prewarm_wait_ns += dt; g_cum_pipe_ns += dt;
@@ -5492,6 +5513,7 @@ static VkPipeline pipe_get(vk_shader *vs, vk_shader *fs, int prim, VkPipelineLay
     if (vs && vs->vary_pruned) vk_shader_prune_pipe();   /* oot-a108: the statistics line of vk_shader_prune */
 #endif
     e->capture = capture;
+    e->requested = 1;
     nvn_hm_put(&g_pipes, &k, e);
     unsigned h = (unsigned)(((uintptr_t)vs >> 4) ^ ((uintptr_t)fs >> 8) ^ k.topo_class) & 63u;
     memo[h] = e;
@@ -5502,8 +5524,8 @@ static VkPipeline pipe_get(vk_shader *vs, vk_shader *fs, int prim, VkPipelineLay
     /* Non-screen colour targets retain the Gerudo capture guard: skipping 64x64 B10G11R11 + depth
        draws permanently changed plaza lighting (09a79bca6). Recognize aligned scene extents before this
        guard: e.g. requested960x540 renders960x536 and must not be mistaken for a persistent probe.
-       Depth-only shadow maps retain the existing worker policy; no capture replay/deferral is added. */
-    int async = compile_threads() > 0 && !g_ohos_wait_for_pso && (screen_aspect || !R.ncolor);
+       Depth-only draws keep the worker policy only when they have no other outputs. */
+    int async = compile_threads() > 0 && !g_ohos_wait_for_pso && !nx_draw_must_finish(capture, vs, fs);
     pso_trace_target_log(&e->k, "demand", e->frame, VK_SUCCESS, 0);
     uint64_t t0 = host_now_ns(); VkPipeline p;
     int cache_probe = V.has_cache_control;

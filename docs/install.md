@@ -78,12 +78,12 @@ Starting the program:
 
 Tap the version number in Settings → About phone until developer mode turns on. Open Settings → System → Developer options and choose a connection.
 
-- **USB** — Enable USB debugging, connect the phone to the PC with a data cable and allow debugging on the phone.
+- **USB** — Enable USB debugging, connect the phone to the PC with a data cable and allow debugging on the phone. If both USB and Wi-Fi are connected, go to **环境** (setup) and click **使用 USB** (use USB). This selects a single connected USB device after checking that it responds. If several USB devices are connected, leave only the intended one connected. A failed selection preserves the previous choice.
 - **Wi-Fi** — Join the same local network on both devices and enable wireless debugging if supported. Open **环境** (setup) → **无线连接…** (wireless connection). Enter the phone's IPv4 debugging address and port as `address:port`. Confirm any authorization request on the phone. The app changes its selection only after the requested phone responds.
 
 The top bar and setup page show the connection type, model and system. Status is checked every five seconds. When a wireless address is selected, retries use that address only. They do not switch phones, repeat an install or resend files. If authorization is denied, check the phone and retry from the setup page. Enter the new endpoint if the address or port changes.
 
-The selection applies only to this session and its builds. Choose **恢复原选择** (restore previous selection) or exit the app to clear the override. This leaves the phone's debugging settings and DevEco Studio connections alone. Without a manual choice, the app uses its original configuration or the only connected phone. For several phones, a target can also be selected under `hdc.target` in the local `nx2h.local.json` file.
+A manual USB or Wi-Fi selection applies only to this session and its builds. Choose **恢复原选择** (restore previous selection) or exit the app to clear the override. This leaves the phone's debugging settings and DevEco Studio connections alone. Without a manual choice, the app uses its original configuration or the only connected phone. For several phones, a target can also be selected under `hdc.target` in the local `nx2h.local.json` file.
 
 You do not have to keep the screen awake yourself: from signing until the game opens, the build wakes the phone every 20 seconds and holds its screen on; afterwards, also after an error or **停止** (stop), the phone gets its own screen-off time back. Keep the cable in until the game opens.
 

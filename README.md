@@ -68,6 +68,7 @@ The packed app is portable: settings, the backends' locations, the icon cache an
 
 ## What's new
 
+- **0.5.4 · Touch controls and rendering.** Fixes shifted controls on resume and missing GPU writes during compilation. Tears of the Kingdom prioritizes pipelines used in the previous session. Use **使用 USB** on the setup page when Wi-Fi is also connected. [Changes](CHANGELOG.md) · [Warm-up details](docs/local-rendering.md)
 - **0.5.3 · Rendering and cache updates.** All six games now synchronize the first memory pool upload and retain warm-up progress as new pipelines are recorded. Rebuild each game you want to update. Check the tool version in the app or with `nx2h --version`. [Changes](CHANGELOG.md) · [Cache details](docs/local-rendering.md)
 - **0.5.2 · Tears of the Kingdom camera.** Rebuild the 1.4.3 app for subject names, focus frames and Compendium registration. [Changes](CHANGELOG.md)
 - **0.5.1 · Wireless phone selection.** Choose an HDC address on the setup page. Only that address is retried during this session. [Connect a phone](docs/install.md#set-up-the-phone)
@@ -217,6 +218,7 @@ NX2Harmony 是一个 Windows 桌面软件，另带命令行。它用你自己的
 
 ## 更新说明
 
+- **0.5.4 · 触控与绘制修复。** 修正切回前台后按键上移和部分绘制在编译时被跳过的问题。《王国之泪》优先预热上次游玩用到的管线。有线和无线同时连接时，可在「环境」页点「使用 USB」。[更新记录](CHANGELOG.md) · [预热说明](docs/local-rendering.zh-CN.md)
 - **0.5.3 · 渲染和缓存更新。** 六款游戏都修正了内存池初始化时的数据同步，积累新管线后可继续预热。请分别重建要更新的游戏并覆盖安装。工具版本可在窗口左上角或通过 `nx2h --version` 查看。[更新记录](CHANGELOG.md) · [缓存说明](docs/local-rendering.zh-CN.md)
 - **0.5.2 · 王国之泪相机。** 重新构建 1.4.3 版本，恢复目标名称、识别框和图鉴登记。见[更新记录](CHANGELOG.md)。
 - **0.5.1 · 无线连接。** 在环境页选择无线调试地址，本次使用期间只重试这个地址。见[准备手机](docs/install.zh-CN.md#准备手机)。

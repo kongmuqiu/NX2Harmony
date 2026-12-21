@@ -81,6 +81,13 @@ struct Game {
   private shortcutTimer: number = -1;
   private menuEvent: number = 0;
   private insetsEpoch: number = 0;
+  private insetsTimer: number = -1;
+  private insetsKnown: boolean = false;
+  private insetsWindow: window.Window | undefined = undefined;
+  private insetsChanged: (change: window.AvoidAreaOptions) => void = (change: window.AvoidAreaOptions): void => {
+    if (this.insetsWindow !== undefined && (change.type === window.AvoidAreaType.TYPE_CUTOUT ||
+      change.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR)) this.refreshInsets();
+  };
   @State areaHeight: number = 0;
   @State dualStick: boolean = false;
   @State standardPad: boolean = false;   // the Switch's own on-screen layout (setting touch_layout)
@@ -166,17 +173,56 @@ struct Game {
     return false;
   }
 
-  private refreshInsets(): void {
-    if (!this.pageAlive || this.areaWidth <= 0 || this.areaHeight <= 0) return;
-    const stamp = ++this.insetsEpoch;
+  private unwatchInsets(): void {
+    const main = this.insetsWindow;
+    this.insetsWindow = undefined;
+    if (main !== undefined) {
+      try {
+        main.off('avoidAreaChange', this.insetsChanged);
+      } catch (e) {
+        // The window may already have been destroyed.
+      }
+    }
+  }
+
+  private cancelInsets(): void {
+    this.insetsEpoch++;
+    if (this.insetsTimer >= 0) clearTimeout(this.insetsTimer);
+    this.insetsTimer = -1;
+  }
+
+  private refreshInsets(settled: boolean = false): void {
+    if (!this.pageAlive || !this.controlsForeground || this.areaWidth <= 0 || this.areaHeight <= 0) return;
+    this.cancelInsets();
+    const stamp = this.insetsEpoch;
+    // During a resume the navigation area may still belong to the launcher.
+    // Coalesce bursts and recheck once even if no change event is delivered.
+    if (!settled) {
+      this.insetsTimer = setTimeout(() => {
+        if (stamp !== this.insetsEpoch) return;
+        this.insetsTimer = -1;
+        this.refreshInsets(true);
+      }, 500);
+    }
     window.getLastWindow(this.context()).then((main: window.Window) => {
-      if (stamp !== this.insetsEpoch || !this.pageAlive) return;
+      if (stamp !== this.insetsEpoch || !this.pageAlive || !this.controlsForeground) return;
+      if (this.insetsWindow !== main) {
+        this.unwatchInsets();
+        try {
+          main.on('avoidAreaChange', this.insetsChanged);
+          this.insetsWindow = main;
+        } catch (e) {
+          // Still use both readings on windows without event support.
+        }
+      }
       const cut = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
       const nav = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
       const ui = this.getUIContext();
       const left = Math.min(this.areaWidth * 0.15, Math.max(0, ui.px2vp(cut.leftRect.width)));
       const right = Math.min(this.areaWidth * 0.15, Math.max(0, ui.px2vp(cut.rightRect.width)));
-      const bottom = Math.min(this.areaHeight * 0.12, Math.max(0, ui.px2vp(nav.bottomRect.height)));
+      const bottom = settled || !this.insetsKnown ?
+        Math.min(this.areaHeight * 0.12, Math.max(0, ui.px2vp(nav.bottomRect.height))) : this.insetBottom;
+      this.insetsKnown = true;
       if (Math.abs(this.insetLeft - left) > 0.5 || Math.abs(this.insetRight - right) > 0.5 ||
         Math.abs(this.insetBottom - bottom) > 0.5) {
         this.resetVersion++;
@@ -495,7 +541,8 @@ struct Game {
 
   aboutToDisappear(): void {
     if (this.showSettings) this.cancelGameSettings();
-    this.insetsEpoch++;
+    this.cancelInsets();
+    this.unwatchInsets();
     this.hideShortcut();
     this.selectButton(false);
     this.pageAlive = false;
@@ -516,7 +563,8 @@ struct Game {
 
   onPageHide(): void {
     if (this.showSettings) this.cancelGameSettings();
-    this.insetsEpoch++;
+    this.cancelInsets();
+    this.unwatchInsets();
     this.hideShortcut();
     this.controlsForeground = false;
     this.selectButton(false);

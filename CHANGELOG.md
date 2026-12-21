@@ -4,6 +4,16 @@
 
 版本号格式：主版本.次版本.修订。每个版本注明它能构建的游戏版本（见 `games.tsv`）。
 
+## 0.5.4 · 2026-12-21 · 前台恢复、绘制顺序和设备选择
+
+- 六款游戏切回前台后重新确认底部手势区域，避免虚拟摇杆和按键一直停在偏高的位置。挖孔区域仍按窗口实际读数避让。
+- 处理会写入后续绘制所需数据的管线时，首次使用会等待创建完成。普通绘制仍可异步编译。首次遇到这些管线时可能有短暂停顿。
+- 修复一维纹理或一维数组缺少绑定时使用二维占位图的问题。《战国无双 5》还会区分找不到纹理对象、三维槽位维度不符和其他视图问题，统计保留重复访问次数。
+- 《王国之泪》会在自动预热的 1,024 项上限内，优先准备上次游玩时实际用到的前 768 项。顺序记录只保存在本机，校验失败会沿用原来的选择规则。
+- 《马力欧赛车世界》会给上次游玩中近期用过的管线留出最多 256 个优先位置。启动清单仍为最多 4,096 项，已完成管线的重建上限仍为 1,024 项。
+- 当多个调试连接同时出现时，桌面端会提示选择。可在「环境」页点「使用 USB」选定唯一可用的有线设备，失败时保留原选择。
+- 六款游戏的支持版本不变。要更新手机上的游戏，请用相同包名和签名分别重新构建并覆盖安装。
+
 ## 0.5.3 · 2026-12-21 · 六款游戏的内存同步和管线预热
 
 - 修复鸿蒙缓存内存池初始化后，CPU 旧数据可能覆盖 GPU 新写入内容的问题。初次复制通过游戏使用的共享缓冲区写入，复制前后与驱动同步。映射或同步失败时，保留原数据并改用导出缓冲区。
@@ -131,6 +141,16 @@
 ## English
 
 Versions are major.minor.patch. Each names the game versions it can build (see `games.tsv`).
+
+### 0.5.4 · 2026-12-21 · Restoring controls, rendering order and device selection
+
+- All six games recheck the gesture area on resume so the touch controls do not stay shifted upward. Display cutouts still use the window's reported bounds.
+- A draw that can write data for later draws now waits for its pipeline on first use. Ordinary draws can still compile asynchronously. Some first uses may take longer.
+- Empty one-dimensional textures and arrays now use matching placeholder images. Samurai Warriors 5 reports unresolved textures, mismatched 3D bindings and other view failures separately while retaining the total number of fallback bindings.
+- Tears of the Kingdom prioritizes up to 768 pipelines used during the previous session within the existing 1,024-entry automatic warm-up budget. A missing or invalid local order file leaves the existing selection rules in place.
+- Mario Kart World prioritizes up to 256 recently used entries within its existing budget of 1,024 pipeline rebuilds. The warm-up list still holds at most 4,096 entries.
+- The desktop app distinguishes multiple debugging connections from a disconnected phone. Use **使用 USB** on the setup page to select a single responding USB device. An unsuccessful attempt leaves the current selection in place.
+- Supported game versions remain unchanged. Rebuild each game you want to update and install it over the existing app using the same bundle name and signature.
 
 ### 0.5.3 · 2026-12-21 · Memory synchronization and pipeline warm-up for all six games
 

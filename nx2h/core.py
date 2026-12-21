@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from . import config, doctor, scan
-from .device import Hdc, WIFI_ENV, phone_detail, wifi_endpoint
+from .device import Hdc, USB_ENV, WIFI_ENV, phone_detail, usb_key, usb_targets, wifi_endpoint
 from .events import Events
 
 
@@ -85,6 +85,26 @@ def wifi_choice() -> str:
     return wifi_endpoint(os.environ.get(WIFI_ENV, ""))
 
 
+def manual_connection() -> bool:
+    return bool(wifi_choice() or os.environ.get(USB_ENV))
+
+
+def connect_usb() -> str:
+    """Choose only a single connected USB transport, even when TCP sees the same phone."""
+    h = Hdc()
+    if not h.available():
+        raise RuntimeError("未找到 hdc，请先检查 DevEco Studio 和 HarmonyOS SDK。")
+    devices = usb_targets(h.run("list", "targets", "-v", timeout=6, with_target=False))
+    if not devices:
+        raise RuntimeError("没有可用的 USB 连接。请连接数据线，在手机上开启 USB 调试并允许连接。")
+    if len(devices) != 1:
+        raise RuntimeError("检测到多个 USB 连接。请只保留要使用的 USB 手机。")
+    h.target = devices[0]
+    if h.shell("echo NX2H_CONNECTED", timeout=3).strip() != "NX2H_CONNECTED":
+        raise RuntimeError("USB 手机没有响应。请确认手机已授权，并检查数据线。")
+    return h.target
+
+
 def connect_wifi(text: str) -> str:
     """Called off the GUI thread. Failed attempts leave the current target untouched."""
     endpoint = wifi_endpoint(text)
@@ -107,6 +127,16 @@ def choose_wifi(endpoint: str) -> None:
         os.environ[WIFI_ENV] = endpoint
     else:
         os.environ.pop(WIFI_ENV, None)
+    os.environ.pop(USB_ENV, None)
+    _phone_names.clear()
+
+
+def choose_usb(target: str) -> None:
+    """Called on the GUI thread only after a successful USB probe."""
+    if not usb_key(target):
+        raise ValueError("无效的 USB 连接。")
+    os.environ[USB_ENV] = target
+    os.environ.pop(WIFI_ENV, None)
     _phone_names.clear()
 
 
@@ -117,7 +147,7 @@ def phone_status() -> tuple:
     target = h.pick() if h.available() else ""
     if not target:
         _phone_names.clear()
-        return False, ""
+        return False, h.selection_issue
     name = _phone_names.get(target) or h.model()
     if name:
         _phone_names[target] = name
