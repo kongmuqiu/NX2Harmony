@@ -342,6 +342,10 @@ static int pool_gpu_skip(const pool_t *o) {
 #else
 static int pool_gpu_skip(const pool_t *o) { (void)o; return 0; }
 #endif
+#if defined(TOTK_GAME_OOT) && defined(TOTK_OHOS) && defined(GPU_VK)
+void mtl_oot_remember_physical(const pool_t *p);
+void mtl_oot_forget_physical(const pool_t *p);
+#endif
 NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
     memset(o, 0, sizeof *o);
@@ -353,6 +357,10 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
         if (mtl_pool_skipped) mtl_pool_skipped(o->mem, o->size, (int)o->flags);
 #endif
     } else if (o->mem && gpu_visible) { pool_gpu_add(o); nvn_dirty_add_range(o->mem, o->size); }
+#if defined(TOTK_GAME_OOT) && defined(TOTK_OHOS) && defined(GPU_VK)
+    else if (o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL))
+        mtl_oot_remember_physical(o);
+#endif
     if (!o->mem) LOG("【红】MemoryPoolInitialize 池没有存储 flags=%#x size=%#llx", o->flags, o->size);
     OLOG("MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, o->size, o->flags);
     if (poollog_env()) LOG("[pool] %p mem=%p..%p size=%#llx flags=%#x game=%p", (void *)p, (void *)o->mem, (void *)(o->mem + o->size), o->size, o->flags, (void *)o->game_mem);
@@ -369,6 +377,11 @@ NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) {
         if (mtl_pool_skipped) mtl_pool_skipped(o->mem, 0, 0);
 #endif
     } else if (o->mem && !(o->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS)) { x_drain(); pool_gpu_del(o); }
+#if defined(TOTK_GAME_OOT) && defined(TOTK_OHOS) && defined(GPU_VK)
+    else if (o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL)) {
+        x_drain(); mtl_oot_forget_physical(o);
+    }
+#endif
     totk_vpool_fini(o); o->magic = 0;
 }
 #ifdef TOTK_OHOS

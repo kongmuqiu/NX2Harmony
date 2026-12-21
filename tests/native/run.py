@@ -24,6 +24,7 @@ for t in [
     "test_pool_remap.py",
     "test_pso_progress.py",
     "test_known_demand.py",
+    "test_oot_mapped_storage.py",
     "test_mesh_policy.py",
     "test_overlay_times.py",
     "test_mesh_persistence.py",

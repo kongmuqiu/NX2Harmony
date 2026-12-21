@@ -1237,7 +1237,13 @@ static pool_ent *own_containing(uintptr_t a, uintptr_t b) {   /* caller holds g_
     for (int i = 0; i < g_npool; i++) { pool_ent *p = g_pools[i]; if (p->kind == K_OWN && a >= p->base && b <= p->end) return p; }
     return NULL;
 }
+#if defined(TOTK_OHOS) && defined(TOTK_GAME_OOT)
+static int oot_donor_overlapping(uintptr_t lo, uintptr_t hi);
+#endif
 static int own_overlapping(uintptr_t a, uintptr_t b) {
+#if defined(TOTK_OHOS) && defined(TOTK_GAME_OOT)
+    if (oot_donor_overlapping(a,b)) return 1;
+#endif
     for (int i = 0; i < g_npool; i++) { pool_ent *p = g_pools[i]; if (p->kind == K_OWN && a < p->end && b > p->base) return 1; }
     return 0;
 }
@@ -1586,6 +1592,9 @@ static void unback_pool(pool_ent *e) {
     if (e->nb) { OH_NativeBuffer_Unreference((OH_NativeBuffer *)e->nb); e->nb = NULL; }
 #endif
 }
+#if defined(TOTK_OHOS) && defined(TOTK_GAME_OOT)
+#include "vk_oot_mapped_storage.h"
+#endif
 static void pool_insert(pool_ent *e) {
     span_changed();
     if (e->kind == K_OWN) atomic_fetch_add_explicit(&g_owner_gen, 1, memory_order_release);
@@ -2096,6 +2105,9 @@ int mtl_pool_alias(void *dst, const void *src, uint64_t size) {
     if (g_pool_mode == POOLS_HOST) return 0;   /* plain shared pages: totk_vpool.c's mremap aliases them */
     pthread_mutex_lock(&g_pool_mu);
     pool_ent *o = own_containing((uintptr_t)src, (uintptr_t)src + size);
+#if defined(TOTK_OHOS) && defined(TOTK_GAME_OOT)
+    if (!o) o = oot_donor_map((uintptr_t)src, size);
+#endif
     int ok = 0;
     if (o && o->fd >= 0) {
         uint64_t off = (uintptr_t)src - o->base;
@@ -4366,7 +4378,8 @@ static uint64_t pool_wait_ticket(uint64_t ticket) {
 #endif
     return elapsed;
 }
-void mtl_pool_finalize(const void *mem) {
+static void pool_finalize_impl(const void *mem, const pool_t *donor) {
+    (void)donor;
     pthread_once(&g_pool_stats_once, pool_stats_init);
     runtime_host_wait wait = {0};
     uint64_t waited = 0;
@@ -4377,7 +4390,7 @@ void mtl_pool_finalize(const void *mem) {
     if (pending && runtime_host_wait_begin) runtime_host_wait_begin(&wait);
     if (pending) waited += pool_wait_ticket(initial);
     uint64_t dirty_start = g_pool_stats && pending ? host_now_ns() : 0;
-    nvn_dirty_remove_range(mem);
+    if (!donor) nvn_dirty_remove_range(mem);
     if (dirty_start) waited += host_now_ns() - dirty_start;
     for (;;) {
         /* Keep one token through retries: no core reacquisition under rec/pool.
@@ -4385,7 +4398,11 @@ void mtl_pool_finalize(const void *mem) {
         if (wait.active) vk_rec_lock(); else vk_rec_lock_texels(&wait);
         uint64_t ticket = vk_submit_now();
         if (pool_gpu_quiet()) {
-            del_range(mem, 0);
+#if defined(TOTK_OHOS) && defined(TOTK_GAME_OOT)
+            if (donor) oot_donor_release(donor);
+            else
+#endif
+            { del_range(mem, 0); }
             vk_rec_unlock();
             break;
         }
@@ -4407,6 +4424,17 @@ void mtl_pool_finalize(const void *mem) {
         pool_stats_report();
     }
 }
+void mtl_pool_finalize(const void *mem) { pool_finalize_impl(mem, NULL); }
+#if defined(TOTK_OHOS) && defined(TOTK_GAME_OOT)
+void mtl_oot_forget_physical(const pool_t *p) {
+    pthread_mutex_lock(&g_pool_mu);
+    oot_donor *d = oot_donors;
+    while (d && d->object != p) d = d->next;
+    int found = d != NULL;
+    pthread_mutex_unlock(&g_pool_mu);
+    if (found) pool_finalize_impl(p->mem, p);
+}
+#endif
 static uint64_t rec_service_percentile(unsigned percent) { /* g_rec_service_mu; upper bound, including overflow */
     uint64_t want = (g_rec_service_stats.samples * percent + 99) / 100, total = 0;
     if (!want) return 0;

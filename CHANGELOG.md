@@ -6,6 +6,8 @@
 
 ## 尚未发布
 
+- 《时之笛》修复森林对话中计算着色器无法绑定虚拟存储缓冲区的问题。在「完整绘制」模式下，后台线程提前创建本次选中的管线对象，减少覆盖安装后首次进入森林时的集中等待。
+- 六款游戏升级后，旧版已验证的预热进度会在下一次缓存保存时补齐配套清单。
 - 修复本机预热后仍可能漏掉首次绘制的问题，例如首次打开《王国之泪》读档页时背景变黑。对已记录且必须重新编译的管线，先完成创建再绘制。首次进入场景时可能有短暂停顿。
 - 六款游戏在切到后台时异步保存本机管线缓存。预热进度单独保留当时的清单，可在新记录追加或使用次数变化后继续恢复。手动指定的清单仍按原规则检查。
 - 《战国无双 5》《时之笛》《马力欧赛车世界》《星之卡比 新星同盟》和《王国之泪》在释放原生内存池时沿用宝可梦的直接写入方式，减少临时映射和重复日志。写入中断后会重试，无法写完时重新复制整个范围，数据完整后才替换映射。
@@ -131,6 +133,8 @@ Versions are major.minor.patch. Each names the game versions it can build (see `
 
 ### Unreleased
 
+- Fix an unbound virtual storage buffer during forest dialogue in Ocarina of Time. Complete drawing mode now recreates the selected pipeline objects on background workers to reduce first-use stalls after an update.
+- On all six games, the next cache save pairs verified progress from the old format with its matching list.
 - Fix missing first draws after local warm-up, including a black background on the load screen in Tears of the Kingdom. If the driver needs to compile a previously recorded state again, the renderer waits before its first draw. Entering a scene can still cause a brief pause.
 - All six games request an asynchronous pipeline cache save on entering the background. A separate copy of the list used at the last checkpoint preserves completed work as new records arrive or usage counts change. Explicit lists keep their existing validation rules.
 - Samurai Warriors 5, Ocarina of Time, Mario Kart World, Kirby Star Allies and Tears of the Kingdom now use the same direct writes as Pokémon when restoring native memory pools. This avoids temporary mappings and cuts repeated logging. Interrupted writes retry. If a write cannot finish, a full copy completes before the mapping changes.

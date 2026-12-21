@@ -4921,11 +4921,19 @@ void vk_pipeline_prewarm(void) {
     else if (automatic && records) g_pw_completed = nx_pso_prefix_done(g_pw_total);
     pipe_ent *head = NULL, *tail = NULL;
     unsigned mesh_restored = 0;
-    if (records && g_pw_total > g_pw_completed && compile_threads()) {
+    /* The device can require fresh objects after a package update even
+     * with an intact driver-cache file. In Ocarina's complete mode, rebuild
+     * the budgeted handles on the existing workers while the title loads.
+     * Keep both the original completion bitmap and explicit list semantics. */
+    int refresh_handles = automatic && g_ohos_wait_for_pso && g_pw_completed &&
+                          g_pw_total && g_pw_total <= 2048u;
+    if (records && (refresh_handles || g_pw_total > g_pw_completed) && compile_threads()) {
+        if (refresh_handles)
+            LOGV("[pso-local] restoring handles for %u previous graphics states", g_pw_completed);
         for (int priority = 1; priority >= 0; priority--) for (uint32_t j = 0; j < g_pw_total; j++) {
             uint32_t i = slots ? slots[j] : j;
             if (records[i].capture != (uint32_t)priority) continue;
-            if (g_pw_done[i/8] >> (i%8) & 1) continue;
+            if (!refresh_handles && (g_pw_done[i/8] >> (i%8) & 1)) continue;
             pso_record *r = records+i; pipe_key k; pso_decode(r, &k);
             k.vs = local_vertex_stage((const char *)r->key, automatic, &mesh_restored);
             k.fs = r->key[80] ? vk_shader_seed((const char *)r->key+80, 1, pso_u32(r->key+160)) : NULL;
