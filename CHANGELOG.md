@@ -6,6 +6,7 @@
 
 ## 尚未发布
 
+- 《马力欧赛车世界》在本机预热时会优先重建最多 1,024 个常用管线对象，减少进入赛道时的集中等待。启动阶段的后台工作量会增加。
 - 《时之笛》修复森林对话中计算着色器无法绑定虚拟存储缓冲区的问题。在「完整绘制」模式下，后台线程提前创建本次选中的管线对象，减少覆盖安装后首次进入森林时的集中等待。
 - 六款游戏升级后，旧版已验证的预热进度会在下一次缓存保存时补齐配套清单。
 - 修复本机预热后仍可能漏掉首次绘制的问题，例如首次打开《王国之泪》读档页时背景变黑。对已记录且必须重新编译的管线，先完成创建再绘制。首次进入场景时可能有短暂停顿。
@@ -133,6 +134,7 @@ Versions are major.minor.patch. Each names the game versions it can build (see `
 
 ### Unreleased
 
+- Mario Kart World rebuilds up to 1,024 frequently used pipeline objects during local warm-up to reduce stalls when entering a race. This adds background work at startup.
 - Fix an unbound virtual storage buffer during forest dialogue in Ocarina of Time. Complete drawing mode now recreates the selected pipeline objects on background workers to reduce first-use stalls after an update.
 - On all six games, the next cache save pairs verified progress from the old format with its matching list.
 - Fix missing first draws after local warm-up, including a black background on the load screen in Tears of the Kingdom. If the driver needs to compile a previously recorded state again, the renderer waits before its first draw. Entering a scene can still cause a brief pause.

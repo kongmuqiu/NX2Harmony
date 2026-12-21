@@ -160,3 +160,24 @@ with tempfile.TemporaryDirectory() as temp:
         check=True,
     )
     subprocess.run([str(p)], check=True)
+
+with tempfile.TemporaryDirectory() as temp:
+    out = Path(temp) / "mkw"
+    folder = backends / "MKW/native-harmonyos/overlay/android/gfx"
+    subprocess.run(
+        [
+            "gcc",
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            str(folder),
+            str(here / "test_mkw_restore.c"),
+            "-o",
+            str(out),
+        ],
+        check=True,
+    )
+    subprocess.run([str(out)], check=True)

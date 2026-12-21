@@ -4508,6 +4508,8 @@ static uint32_t pipe_write_mask(const pipe_key *k) {   /* the key's channel mask
 #undef vk_pipeline_keys_saved
 #include "vk_pso_progress.h"
 #include "vk_pso_plan.h"
+#include "vk_mkw_restore.h"
+static uint32_t mkw_handle_count, mkw_handles_ready;
 
 /* Both fast-link and ordinary publication run this with g_pq_mu held. Keep the
  * reader and file checks strict. A state the format cannot encode stays live only. */
@@ -5004,7 +5006,13 @@ static vk_lend pipe_publish(pipe_ent *e, VkResult r, VkPipeline p, uint64_t dt) 
         e->failures++;
     } else if (e->failures) LOGV("pipeline recovered key %p after %u failed attempts", (void *)e, e->failures);
     if (!r) pso_collect_checked(e);
-    pso_complete(e, r, dt);
+    /* The checkpoint already includes successfully restored states.
+     * Keep live handle counts separate from persistent completion. */
+    if (!r && mkw_handle_count && e->list_index &&
+        (g_pw_done[(e->list_index-1)/8] >> ((e->list_index-1)%8) & 1)) {
+        if (++mkw_handles_ready == mkw_handle_count || !(mkw_handles_ready % 128u))
+            LOGV("[pso-local] graphics handles ready %u/%u", mkw_handles_ready, mkw_handle_count);
+    } else pso_complete(e, r, dt);
     e->optimized_ns = dt;
     e->p = p;
     atomic_store_explicit(&e->state, r ? PE_FAILED : PE_READY, memory_order_release);
@@ -5356,11 +5364,15 @@ void vk_pipeline_prewarm(void) {
     else if (automatic && records) g_pw_completed = nx_pso_prefix_done(g_pw_total);
     pipe_ent *head = NULL, *tail = NULL;
     unsigned mesh_restored = 0;
-    if (records && g_pw_total > g_pw_completed && compile_threads()) {
+    uint8_t restored[PSO_BITMAP_BYTES] = {0};
+    unsigned refresh = automatic && records && g_pw_completed ?
+        mkw_handle_plan(records, g_pso_count, slots, g_pw_total, g_pw_done, restored) : 0;
+    if (records && (refresh || g_pw_total > g_pw_completed) && compile_threads()) {
         for (int priority = 1; priority >= 0; priority--) for (uint32_t j = 0; j < g_pw_total; j++) {
             uint32_t i = slots ? slots[j] : j;
             if (records[i].capture != (uint32_t)priority) continue;
-            if (g_pw_done[i/8] >> (i%8) & 1) continue;
+            int ready = (g_pw_done[i/8] >> (i%8)) & 1;
+            if (ready && !(restored[i/8] >> (i%8) & 1)) continue;
             pso_record *r = records+i; pipe_key k; pso_decode(r, &k);
             k.vs = local_vertex_stage((const char *)r->key, automatic, &mesh_restored);
             k.fs = r->key[80] ? vk_shader_seed((const char *)r->key+80, 1, pso_u32(r->key+160)) : NULL;
@@ -5368,12 +5380,14 @@ void vk_pipeline_prewarm(void) {
             if (nvn_hm_get(&g_pipes, &k)) continue;
             pipe_ent *e = calloc(1, sizeof *e);
             if (!e) { RED(4, "[pso-prewarm] entry allocation failed"); break; }
+            if (ready) ++mkw_handle_count;
             e->k = k; e->layout = vk_layout_of(k.vs, k.fs); e->list_index = i+1;
             e->capture = r->capture; e->predicted = 1; /* first demand must build/join, never skip a formerly cached draw */
             nvn_hm_put(&g_pipes, &k, e);
             if (tail) tail->next = e; else head = e; tail = e;
         }
     }
+    if (mkw_handle_count) LOGV("[pso-local] rebuilding %u repeated graphics handles", mkw_handle_count);
     if (mesh_restored) LOGV("[pso-local] restored %u vertex stages from mesh sources", mesh_restored);
     free(slots);
     free(records);
