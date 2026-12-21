@@ -5177,6 +5177,26 @@ predicted_done:;
 void vk_pipeline_test_predict(const uint8_t *ops) { pipe_predict_maybe(ops); }
 #endif
 
+/* A saved driver cache is not a live pipeline handle. A scene can draw a
+ * menu backdrop just once. If the driver requests another compile, preserve
+ * that first use for exact states known before this run, including those
+ * outside the startup budget. Keep new screen states asynchronous. */
+static int nx_pso_known_demand(const pipe_key *key) {
+    if (!nx_pso_start_count || !key->vs) return 0;
+    pso_record r;
+    pipe_key k = *key;
+    vk_shader *mesh = local_mesh_parent((vk_shader *)k.vs);
+    if (mesh) k.vs = mesh;
+    pso_encode(&k, &r);
+    if (!pso_valid(&r)) return 0;
+    pthread_mutex_lock(&g_pq_mu);
+    uintptr_t index = (uintptr_t)nvn_hm_get(&g_pso_keys, r.key);
+    int known = index && index <= nx_pso_start_count && index <= g_pso_count &&
+                !memcmp(g_pso_records[index-1].key, r.key, PSO_KEY_BYTES);
+    pthread_mutex_unlock(&g_pq_mu);
+    return known;
+}
+
 void vk_pipeline_prewarm(void) {
 #ifndef TOTK_PSO_COLLECT_DEFAULT
 #define TOTK_PSO_COLLECT_DEFAULT 0
@@ -5367,6 +5387,7 @@ static VkPipeline pipe_get(vk_shader *vs, vk_shader *fs, int prim, VkPipelineLay
                                      cache_probe ? VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT : 0, -1);
     if (r == VK_PIPELINE_COMPILE_REQUIRED) {
         VkPipeline fast = async ? pipe_fast_get(e) : VK_NULL_HANDLE;
+        if (async && !fast && nx_pso_known_demand(&e->k)) async = 0;
         /* Queue the actual draw before speculative jobs; a synchronous miss can overlap their builds. */
         if (async) { e->wait_sub = vk_game_submit_serial(); e->skipped = fast ? 0 : 1; pipe_enqueue(e); }
         pipe_predict_maybe(vk_exec_draw_next());

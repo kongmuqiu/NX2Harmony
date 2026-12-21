@@ -68,6 +68,8 @@ Each game records successful pipeline creations during play. When the game moves
 
 Automatic warm-up keeps one matching list per driver cache, up to about 12.4 MiB. On restart, the renderer validates the list, progress marker and driver cache and checks that the original pipeline keys still occur in order. Higher use counts and newly appended keys retain completed work within the current scheduling budget. New keys count only after successful creation. Damaged files, incompatible caches or reordered keys can require new work. Explicit lists retain their existing validation rules.
 
+Local warm-up also covers a first draw that needs an exact state recorded before startup. If the driver requests another compilation and no ready pipeline is available, the draw waits, even for a known state outside the startup budget. This protects one-time draws such as menu backgrounds. New screen states can still compile asynchronously. The complete drawing mode waits for new pipelines as well.
+
 Where supported, local pipeline warm-up reuses previously encountered, reconstructible states. A new area can still create pipelines. Compare first visits with repeat visits and test long sessions. Measure running, racing and combat with actual game presents. Exclude stationary screens, menus and animation interpolation from gameplay claims. Review long frames, skipped draws and visual correctness in addition to averages.
 
 The additional host regression checks run on Linux with GCC, Python and zlib development files via `python3 -I -B tests/native/run.py`. They use synthetic inputs.

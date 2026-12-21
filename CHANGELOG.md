@@ -6,6 +6,7 @@
 
 ## 尚未发布
 
+- 修复本机预热后仍可能漏掉首次绘制的问题，例如首次打开《王国之泪》读档页时背景变黑。对已记录且必须重新编译的管线，先完成创建再绘制。首次进入场景时可能有短暂停顿。
 - 六款游戏在切到后台时异步保存本机管线缓存。预热进度单独保留当时的清单，可在新记录追加或使用次数变化后继续恢复。手动指定的清单仍按原规则检查。
 - 《战国无双 5》《时之笛》《马力欧赛车世界》《星之卡比 新星同盟》和《王国之泪》在释放原生内存池时沿用宝可梦的直接写入方式，减少临时映射和重复日志。写入中断后会重试，无法写完时重新复制整个范围，数据完整后才替换映射。
 - 宝可梦传说 Z-A 在切换道具和招式说明时只上传字库发生变化的连续行。保留原检查频率，最多为两张字库留出 8 MiB。存在待完成的 GPU 写入或无法安全复制时，沿用原上传方式。
@@ -130,6 +131,7 @@ Versions are major.minor.patch. Each names the game versions it can build (see `
 
 ### Unreleased
 
+- Fix missing first draws after local warm-up, including a black background on the load screen in Tears of the Kingdom. If the driver needs to compile a previously recorded state again, the renderer waits before its first draw. Entering a scene can still cause a brief pause.
 - All six games request an asynchronous pipeline cache save on entering the background. A separate copy of the list used at the last checkpoint preserves completed work as new records arrive or usage counts change. Explicit lists keep their existing validation rules.
 - Samurai Warriors 5, Ocarina of Time, Mario Kart World, Kirby Star Allies and Tears of the Kingdom now use the same direct writes as Pokémon when restoring native memory pools. This avoids temporary mappings and cuts repeated logging. Interrupted writes retry. If a write cannot finish, a full copy completes before the mapping changes.
 - Pokémon Legends Z-A uploads changed bands of its font atlas when switching item and move descriptions. The normal checks still run on every eligible submission. Two CPU copies use at most 8 MiB for pixels. Pending GPU writes or unavailable staging retain the existing upload path.
