@@ -4632,7 +4632,15 @@ static vk_lend pipe_publish(pipe_ent *e, VkResult r, VkPipeline p, uint64_t dt) 
         e->failures++;
     } else if (e->failures) LOGV("pipeline recovered key %p after %u failed attempts", (void *)e, e->failures);
     if (!r) pso_collect_checked(e);
-    pso_complete(e, r, dt);
+    /* A successful rebuild of a saved slot contributes time but no new
+     * progress. Calling pso_complete for each one can emit hundreds of
+     * identical reports while the completed count is a multiple of 64.
+     * Preserve failures, newly completed slots and the final report. */
+    if (!r && e->list_index && g_pw_head &&
+        (g_pw_done[(e->list_index - 1u) / 8] & (1u << ((e->list_index - 1u) % 8))))
+        g_pw_ns += dt;
+    else
+        pso_complete(e, r, dt);
     e->optimized_ns = dt;
     e->p = p;
     atomic_store_explicit(&e->state, r ? PE_FAILED : PE_READY, memory_order_release);
@@ -4977,11 +4985,19 @@ void vk_pipeline_prewarm(void) {
     if (slots) g_pw_completed = nx_pso_resumed(slots, g_pw_total, g_pw_done);
     else if (automatic && records) g_pw_completed = nx_pso_prefix_done(g_pw_total);
     pipe_ent *head = NULL, *tail = NULL;
-    if (records && g_pw_total > g_pw_completed && compile_threads()) {
+    /* The device can require fresh objects after a package update even
+     * with an intact driver-cache file. For Tears of the Kingdom, rebuild
+     * the budgeted handles on the existing workers while the title loads.
+     * Keep both the original completion bitmap and explicit list semantics. */
+    int refresh_handles = automatic && g_pw_completed &&
+                          g_pw_total && g_pw_total <= 1024u;
+    if (records && (refresh_handles || g_pw_total > g_pw_completed) && compile_threads()) {
+        if (refresh_handles)
+            LOGV("[pso-local] restoring handles for %u previous graphics states", g_pw_completed);
         for (int priority = 1; priority >= 0; priority--) for (uint32_t j = 0; j < g_pw_total; j++) {
             uint32_t i = slots ? slots[j] : j;
             if (records[i].capture != (uint32_t)priority) continue;
-            if (g_pw_done[i/8] >> (i%8) & 1) continue;
+            if (!refresh_handles && (g_pw_done[i/8] >> (i%8) & 1)) continue;
             pso_record *r = records+i; pipe_key k; pso_decode(r, &k);
             k.vs = vk_shader_seed((const char *)r->key, 0, 0);
             k.fs = r->key[80] ? vk_shader_seed((const char *)r->key+80, 1, pso_u32(r->key+160)) : NULL;

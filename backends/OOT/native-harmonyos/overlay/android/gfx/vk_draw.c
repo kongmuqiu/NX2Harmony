@@ -4572,7 +4572,15 @@ static vk_lend pipe_publish(pipe_ent *e, VkResult r, VkPipeline p, uint64_t dt) 
         e->failures++;
     } else if (e->failures) LOGV("pipeline recovered key %p after %u failed attempts", (void *)e, e->failures);
     if (!r) pso_collect_checked(e);
-    pso_complete(e, r, dt);
+    /* A successful rebuild of a saved slot contributes time but no new
+     * progress. Calling pso_complete for each one can emit hundreds of
+     * identical reports while the completed count is a multiple of 64.
+     * Preserve failures, newly completed slots and the final report. */
+    if (!r && e->list_index && g_pw_head &&
+        (g_pw_done[(e->list_index - 1u) / 8] & (1u << ((e->list_index - 1u) % 8))))
+        g_pw_ns += dt;
+    else
+        pso_complete(e, r, dt);
     e->optimized_ns = dt;
     e->p = p;
     atomic_store_explicit(&e->state, r ? PE_FAILED : PE_READY, memory_order_release);

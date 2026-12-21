@@ -72,7 +72,19 @@ Local warm-up also covers a first draw that needs an exact state recorded before
 
 Mario Kart World selects up to 4,096 entries for automatic warm-up. The driver cache persists across launches, but each process needs its own pipeline objects. Alongside unfinished work, background workers rebuild up to 1,024 completed entries from this selection, ranked by use count. Only entries used at least twice qualify. Rebuilding keeps the original progress intact. This step does not run when warm-up is disabled or an explicit list is supplied. Measure startup and race entry separately.
 
-In Ocarina of Time, complete drawing mode recreates the selected pipeline objects in the background. The first draw can still wait if its pipeline is not ready. Forest dialogue also uses a whole-pool virtual mapping. Native storage for this class of mapping is allocated on a full mapping request, capped at 320 MiB in total. The tested scene requested 305 MiB. This allocation is separate from the on-disk warm-up list.
+In Pokémon Legends Z-A and Ocarina of Time, complete drawing mode recreates the selected pipeline objects in the background. Automatic warm-up selects up to 768 and 2,048 entries respectively. Explicit lists retain their original behavior. The first draw can still wait if its pipeline is not ready.
+
+Forest dialogue in Ocarina of Time also uses a whole-pool virtual mapping. Native storage for this class of mapping is allocated on a full mapping request, capped at 320 MiB in total. The tested scene requested 305 MiB. This allocation is separate from the on-disk warm-up list.
+
+Kirby Star Allies and Tears of the Kingdom rebuild previously completed pipeline objects from the current automatic selection in both local warm-up and complete drawing modes. The budgets are 768 and 1,024 entries respectively. This adds work at startup. Manual lists and disabled warm-up retain their original behavior.
+
+## HarmonyOS pool initialization
+
+All six backends copy the original data into each newly backed pool. For a cached import, the renderer uses the same dma-buf for initialization and the guest mapping. It brackets the initial CPU write with DMA_BUF_IOCTL_SYNC start and end operations before installing that mapping. If mapping or synchronization fails, the renderer retains the original data and retries with an exported buffer. This happens once per mapping.
+
+In a separate on-device check, the CPU wrote a known pattern to 4 MiB and the GPU replaced it. The test checked the result immediately and again 14 presents later. On the tested phone, old CPU values reappeared in all 12 rounds with the former path. Explicit dma-buf synchronization preserved both the initial CPU data and the subsequent GPU writes in all 12 rounds. The exported buffer also passed all 12 rounds. This test covers initialization. Intermittent geometry errors still need scene-level verification.
+
+## Checking gameplay
 
 Where supported, local pipeline warm-up reuses previously encountered, reconstructible states. A new area can still create pipelines. Compare first visits with repeat visits and test long sessions. Measure running, racing and combat with actual game presents. Exclude stationary screens, menus and animation interpolation from gameplay claims. Review long frames, skipped draws and visual correctness in addition to averages.
 

@@ -4,22 +4,22 @@
 
 版本号格式：主版本.次版本.修订。每个版本注明它能构建的游戏版本（见 `games.tsv`）。
 
-## 尚未发布
+## 0.5.3 · 2026-12-21 · 六款游戏的内存同步和管线预热
 
+- 修复鸿蒙缓存内存池初始化后，CPU 旧数据可能覆盖 GPU 新写入内容的问题。初次复制通过游戏使用的共享缓冲区写入，复制前后与驱动同步。映射或同步失败时，保留原数据并改用导出缓冲区。
+- 《星之卡比 新星同盟》和《王国之泪》会在自动预热时重新创建已选中的管线对象，减少进入关卡或读档时的等待。
 - 《马力欧赛车世界》在本机预热时会优先重建最多 1,024 个常用管线对象，减少进入赛道时的集中等待。启动阶段的后台工作量会增加。
 - 《时之笛》修复森林对话中计算着色器无法绑定虚拟存储缓冲区的问题。在「完整绘制」模式下，后台线程提前创建本次选中的管线对象，减少覆盖安装后首次进入森林时的集中等待。
 - 六款游戏升级后，旧版已验证的预热进度会在下一次缓存保存时补齐配套清单。
 - 修复本机预热后仍可能漏掉首次绘制的问题，例如首次打开《王国之泪》读档页时背景变黑。对已记录且必须重新编译的管线，先完成创建再绘制。首次进入场景时可能有短暂停顿。
 - 六款游戏在切到后台时异步保存本机管线缓存。预热进度单独保留当时的清单，可在新记录追加或使用次数变化后继续恢复。手动指定的清单仍按原规则检查。
 - 《战国无双 5》《时之笛》《马力欧赛车世界》《星之卡比 新星同盟》和《王国之泪》在释放原生内存池时沿用宝可梦的直接写入方式，减少临时映射和重复日志。写入中断后会重试，无法写完时重新复制整个范围，数据完整后才替换映射。
-- 宝可梦传说 Z-A 在切换道具和招式说明时只上传字库发生变化的连续行。保留原检查频率，最多为两张字库留出 8 MiB。存在待完成的 GPU 写入或无法安全复制时，沿用原上传方式。
-
-## 0.5.3 · 2026-12-20 · 王国之泪贴图复用与工具版本显示
-
+- 《宝可梦传说 Z-A》在「完整绘制」模式下会在后台提前重建本次自动预热选中的管线，减少进城和移动时的编译等待。
+- 《宝可梦传说 Z-A》在切换道具和招式说明时只上传字库发生变化的连续行。保留原检查频率，最多为两张字库留出 8 MiB。存在待完成的 GPU 写入或无法安全复制时，沿用原上传方式。
 - 《王国之泪》1.4.3 复用已经释放的 BC 和 ASTC 8×6 图像，减少打开地图、相机和返回场景时的重复上传。复用前检查内存池、排布和内容，显存紧张时回收。
 - 大型 BC4 和 BC5 贴图未命中时可并行解码。运行中变化的 5120×5120 单通道贴图不再挤占本地缓存。旧缓存接近写满时，可额外使用最多 4 MiB 保存重复使用的小贴图。
 - 工具版本显示在桌面窗口左上角，也可运行 `nx2h --version` 查看。安装说明改为从 Releases 的 Latest 下载完整包。
-- 如从 0.5.2 升级，只需重新构建并覆盖安装《王国之泪》即可使用手机端改进。其他五款游戏的支持版本不变。
+- 从 0.5.2 升级时，请使用新版后端分别重建要更新的游戏，保留原包名和签名后覆盖安装。六款游戏的支持版本不变。
 
 ## 0.5.2 · 2026-12-20 · 王国之泪相机识别
 
@@ -132,22 +132,22 @@
 
 Versions are major.minor.patch. Each names the game versions it can build (see `games.tsv`).
 
-### Unreleased
+### 0.5.3 · 2026-12-21 · Memory synchronization and pipeline warm-up for all six games
 
+- Fix stale CPU cache lines overwriting newer GPU data after HarmonyOS pool initialization. The renderer synchronizes CPU access to the shared buffer on both sides of the initial copy. If mapping or synchronization fails, it retains the original bytes and retries with an exported buffer.
+- Kirby Star Allies and Tears of the Kingdom rebuild selected pipeline objects during automatic warm-up to reduce stalls on entering a stage or loading a save.
 - Mario Kart World rebuilds up to 1,024 frequently used pipeline objects during local warm-up to reduce stalls when entering a race. This adds background work at startup.
 - Fix an unbound virtual storage buffer during forest dialogue in Ocarina of Time. Complete drawing mode now recreates the selected pipeline objects on background workers to reduce first-use stalls after an update.
 - On all six games, the next cache save pairs verified progress from the old format with its matching list.
 - Fix missing first draws after local warm-up, including a black background on the load screen in Tears of the Kingdom. If the driver needs to compile a previously recorded state again, the renderer waits before its first draw. Entering a scene can still cause a brief pause.
 - All six games request an asynchronous pipeline cache save on entering the background. A separate copy of the list used at the last checkpoint preserves completed work as new records arrive or usage counts change. Explicit lists keep their existing validation rules.
 - Samurai Warriors 5, Ocarina of Time, Mario Kart World, Kirby Star Allies and Tears of the Kingdom now use the same direct writes as Pokémon when restoring native memory pools. This avoids temporary mappings and cuts repeated logging. Interrupted writes retry. If a write cannot finish, a full copy completes before the mapping changes.
+- In complete drawing mode, Pokémon Legends Z-A recreates the pipelines selected by automatic warm-up on a background worker to reduce compilation stalls in the city.
 - Pokémon Legends Z-A uploads changed bands of its font atlas when switching item and move descriptions. The normal checks still run on every eligible submission. Two CPU copies use at most 8 MiB for pixels. Pending GPU writes or unavailable staging retain the existing upload path.
-
-### 0.5.3 · 2026-12-20 · Texture reuse in Tears of the Kingdom and tool version display
-
 - Reuse idle BC and ASTC 8×6 images in Tears of the Kingdom 1.4.3. Pool, layout and content checks guard each reuse. Idle images are released under memory pressure.
 - Decode large BC4 and BC5 misses in parallel. Keep the changing 5120×5120 atlas out of the persistent cache. A nearly full installation can store small recurring slices in a separate file of up to 4 MiB.
 - Check the tool version in the top left of the app or run `nx2h --version`. Setup instructions now point to Latest in Releases.
-- When upgrading from 0.5.2, rebuild Tears of the Kingdom and install it over the existing app to apply the phone-side changes. Support for the other five games is unchanged.
+- To upgrade from 0.5.2, rebuild each game you want to update with the new backend. Keep its bundle name and signing identity and install over the existing app. The supported game versions are unchanged.
 
 ### 0.5.2 · 2026-12-20 · Tears of the Kingdom camera recognition
 

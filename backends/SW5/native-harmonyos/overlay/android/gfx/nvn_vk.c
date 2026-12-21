@@ -1734,8 +1734,8 @@ static void ohos_nb_probe(void) {
    (vkAllocateMemory exporting a native buffer) gets memory whose CPU mapping is uncached whatever the Vulkan memory type:
    the CPU reads it at ~1.4 GB/s, and the game and the command walker read pool memory constantly. A cached native
    buffer maps at ~36 GB/s ([ohos-nb] probe). The driver imports it as memory type 1 (HOST_CACHED, not HOST_COHERENT);
-   with protectedMemory off it keeps I/O coherency (the GPU snoops the CPU caches; "close io coherency" otherwise), and
-   pools are never vkMapMemory'd, so no flush/invalidate calls exist to make. The fd of the buffer's handle is mapped at
+   publish the initial write through the dma-buf before replacing guest memory.
+   The fd of the buffer's handle is mapped at
    the guest address as before. Returns that fd (duplicated), or -1 with nothing left allocated.
    TOTK_OHOS_POOL_ALLOC=export keeps the export path. */
 static int ohos_pool_import(pool_ent *e, size_t size) {
@@ -1776,6 +1776,9 @@ static int ohos_pool_import(pool_ent *e, size_t size) {
 /* Give [base, end) its own device memory. 0 on failure (the pool then runs on the CPU path). */
 static const void *g_back_src;   /* lazy_back_unit: back_pool copies the unit's contents from this snapshot (else from the pool) */
 static int g_lazy_backing;   /* lazy_back_units is backing (g_pool_mu) */
+#ifdef TOTK_OHOS
+#include "vk_pool_init.h"
+#endif
 static int back_pool(pool_ent *e) {
     size_t size = e->end - e->base;
     VkMemoryRequirements req;
@@ -1818,15 +1821,15 @@ static int back_pool(pool_ent *e) {
         if (!how || strcmp(how, "export")) { fd = ohos_pool_import(e, size); imported = fd >= 0; }
 #endif
     }
+ohos_export_pool:
     if (g_pool_mode == POOLS_OHOS && !imported) {
         /* Dedicated export as an OH_NativeBuffer; its BufferHandle fd (a dma-buf) is then mapped as in export. The fd is
            duplicated, so the native buffer wrappers are released at once: the device memory and the fd keep it alive. */
         e->buf = make_buffer(size, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OHOS_NATIVE_BUFFER_BIT_OHOS, &req);
         int t = pick_host_type(req.memoryTypeBits);
         /* Maleoon has no HOST_CACHED | HOST_COHERENT type, so pick_host_type takes the coherent uncached one, whose
-           mapping the CPU reads at ~1.5 GB/s (ordinary memory ~38 GB/s; [ohos-pool-bw]). With protectedMemory off the
-           driver keeps I/O coherency on (no "close io coherency"): the GPU snoops the CPU caches, so the cached type
-           stays coherent at submission granularity. TOTK_OHOS_POOL_TYPE=<index> forces a type (diagnostic). */
+           mapping the CPU reads at ~1.5 GB/s (ordinary memory ~38 GB/s; [ohos-pool-bw]).
+           TOTK_OHOS_POOL_TYPE=<index> forces a type (diagnostic). */
         {   const char *pt = getenv("TOTK_OHOS_POOL_TYPE"); static int said;
             if (pt && *pt) { int want = atoi(pt); if (want >= 0 && want < 32 && (req.memoryTypeBits >> want & 1)) t = want; }
             if (!said++) LOGV("pools: memory type %d (allowed %#x, TOTK_OHOS_POOL_TYPE=%s)", t, req.memoryTypeBits, pt ? pt : "unset"); }
@@ -1879,15 +1882,23 @@ static int back_pool(pool_ent *e) {
     VKCHECK(vkBindBufferMemory(g_dev, e->buf, e->mem, 0));
     /* Move the contents in, then put the dma-buf where they were: one mmap replaces the pages at once. */
     void *tmp = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+#ifdef TOTK_OHOS
+    if (imported && (tmp == MAP_FAILED || !nx_pool_sync_write(fd, DMA_BUF_SYNC_START))) {
+        if (tmp != MAP_FAILED) munmap(tmp, size);
+        nx_pool_drop_import(e, fd);
+        fd = -1; imported = 0;
+        goto ohos_export_pool;
+    }
+#endif
     if (tmp == MAP_FAILED) DIE("pool %#llx+%#zx: mapping the dma-buf: %s", (unsigned long long)e->base, size, strerror(errno));
 #ifdef TOTK_OHOS
+    size_t copied = 0;
     if (!g_back_src) {
         /* Only the pages the guest has (mincore); a page it never touched is a hole of its shared memory, which reading
            would allocate first, so the dma-buf gets zeros there instead. The shared memory's pages are then punched out
            (MADV_REMOVE): replacing the mapping alone left them allocated in the shmem object, out of every RSS but in
            the phone's memory (oot-a46: memmgr at its lowest available buffer while the game loaded). */
         static unsigned char vec[8192];   /* 32 MiB of 4 KiB pages a call; the pool lock serializes back_pool */
-        size_t copied = 0;
         for (size_t at = 0; at < size; at += sizeof vec * 4096) {
             size_t n = size - at < sizeof vec * 4096 ? size - at : sizeof vec * 4096, pages = (n + 4095) / 4096;
             if (mincore((void *)(e->base + at), n, vec)) { memcpy((uint8_t *)tmp + at, (const void *)(e->base + at), n); copied += n; continue; }
@@ -1897,15 +1908,25 @@ static int back_pool(pool_ent *e) {
                 else memset((uint8_t *)tmp + at + p * 4096, 0, len);
             }
         }
+    } else
+#endif
+    memcpy(tmp, g_back_src ? g_back_src : (const void *)e->base, size);
+#ifdef TOTK_OHOS
+    if (imported && !nx_pool_sync_write(fd, DMA_BUF_SYNC_END)) {
+        munmap(tmp, size);
+        /* The guest bytes are still intact. Only an import can come here,
+         * so the export retry cannot loop. */
+        nx_pool_drop_import(e, fd);
+        fd = -1; imported = 0;
+        goto ohos_export_pool;
+    }
+    if (!g_back_src) {
         if (madvise((void *)e->base, size, MADV_REMOVE) && errno == EACCES && !mprotect((void *)e->base, size, PROT_READ | PROT_WRITE))
             madvise((void *)e->base, size, MADV_REMOVE);
         static uint64_t g_backed_total, g_backed_copied; g_backed_total += size; g_backed_copied += copied;
         static int said; if (said++ < 6) LOGV("pool %#llx+%#zx: native buffer filled from %zu resident bytes (all pools so far: %llu of %llu MiB were resident)", (unsigned long long)e->base, size,
                                              copied, (unsigned long long)(g_backed_copied >> 20), (unsigned long long)(g_backed_total >> 20));
-    } else
-#endif
-    memcpy(tmp, g_back_src ? g_back_src : (const void *)e->base, size);
-#ifdef TOTK_OHOS
+    }
     /* not atomic for other threads on this kernel: a game thread touching the range during the call faults (ohos_fault.c retries it) */
     { void ohos_fault_moving(uintptr_t, uintptr_t); ohos_fault_moving(e->base, e->end); }
 #endif
@@ -1922,7 +1943,7 @@ static int back_pool(pool_ent *e) {
            them compared with ordinary memory? Once per process on a pool of at least 4 MiB, before the game uses it:
            the bytes are saved and put back. */
         static int probed;
-        if (!probed && size >= (4u << 20) && !g_lazy_backing) {   /* not a pool that gets its memory late: the game may be writing it */
+        if (!probed && !imported && size >= (4u << 20) && !g_lazy_backing) {   /* not a pool that gets its memory late: the game may be writing it */
             probed = 1;
             const size_t n = 4u << 20; uint8_t *anon = malloc(n), *save = malloc(n);
             if (anon && save) {
